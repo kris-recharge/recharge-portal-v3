@@ -991,14 +991,14 @@ async def export_maintenance(
     def _loc_label(external_id, site_name) -> str:
         return location_label(external_id) if external_id else (site_name or "")
 
-    # Submitted-timestamp lookup per record, reused on the detail sheets.
-    submitted_by_id = {r["id"]: _ak_dt(r["record_timestamp"]) for r in record_rows}
+    # When-the-work-was-done lookup per record, reused on the detail sheets.
+    performed_at_by_id = {r["id"]: _ak_dt(r["record_timestamp"]) for r in record_rows}
     evse_by_id = {r["id"]: _evse_label(r["external_id"], r["charger_name"]) for r in record_rows}
 
     # ── Sheet 1: PM Logs (one row per log) ────────────────────────────────────
     log_columns = [
         "Log ID", "EVSE", "Location", "Record Type", "Technician",
-        "Submitted (AK)", "Onsite Hrs", "Mobilized Hrs", "Labor Rate ($/hr)", "Overall Result",
+        "Performed (AK)", "Onsite Hrs", "Mobilized Hrs", "Labor Rate ($/hr)", "Overall Result",
         "Firmware", "Work Description", "Additional Work Needed",
         "Planned Future Work",
     ]
@@ -1023,7 +1023,7 @@ async def export_maintenance(
 
     # ── Sheet 2: Task Results (one row per question) ──────────────────────────
     task_columns = [
-        "Log ID", "EVSE", "Submitted (AK)", "Category", "Question",
+        "Log ID", "EVSE", "Performed (AK)", "Category", "Question",
         "Response", "Measured Value", "Unit", "Critical", "Notes",
     ]
     task_data: list[list] = []
@@ -1033,7 +1033,7 @@ async def export_maintenance(
         task_data.append([
             rid,
             evse_by_id.get(rid, ""),
-            submitted_by_id.get(rid),
+            performed_at_by_id.get(rid),
             tr["task_category"] or "",
             tr["task_name"] or "",
             _task_response(tr),
@@ -1047,7 +1047,7 @@ async def export_maintenance(
     # Line Total is what the Year-End P&L counts: quantity × unit cost, zero
     # when the line is warranty-covered.
     part_columns = [
-        "Log ID", "EVSE", "Submitted (AK)", "Part Name", "Part Number",
+        "Log ID", "EVSE", "Performed (AK)", "Part Name", "Part Number",
         "Action Taken", "Notes", "Qty", "Unit Cost", "Warranty", "Line Total",
         "Vendor", "Invoice #",
     ]
@@ -1057,7 +1057,7 @@ async def export_maintenance(
         part_data.append([
             rid,
             evse_by_id.get(rid, ""),
-            submitted_by_id.get(rid),
+            performed_at_by_id.get(rid),
             p["part_name"] or "",
             p["part_number"] or "",
             p["action_taken"] or "",
@@ -1080,21 +1080,21 @@ async def export_maintenance(
     ws1.append(log_columns)
     for row in log_data:
         ws1.append(row)
-    for cell in ws1["F"][1:]:   # Submitted (AK)
+    for cell in ws1["F"][1:]:   # Performed (AK)
         cell.number_format = _XLSX_DT_FORMAT
 
     ws2 = wb.create_sheet(title="Task Results")
     ws2.append(task_columns)
     for row in task_data:
         ws2.append(row)
-    for cell in ws2["C"][1:]:   # Submitted (AK)
+    for cell in ws2["C"][1:]:   # Performed (AK)
         cell.number_format = _XLSX_DT_FORMAT
 
     ws3 = wb.create_sheet(title="Parts Replaced")
     ws3.append(part_columns)
     for row in part_data:
         ws3.append(row)
-    for cell in ws3["C"][1:]:   # Submitted (AK)
+    for cell in ws3["C"][1:]:   # Performed (AK)
         cell.number_format = _XLSX_DT_FORMAT
 
     filename = f"maintenance_{start_date}_to_{end_date}"

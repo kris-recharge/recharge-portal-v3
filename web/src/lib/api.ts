@@ -779,6 +779,7 @@ export interface MaintenanceRecord {
   hyperdoc_submitted: boolean
   hyperdoc_submitted_at: string | null
   pm_template_version: string | null
+  created_at: string | null     // when the record was entered (record_timestamp = when work was done)
   site_name: string | null
   parts: PartReplaced[]
 }
@@ -842,6 +843,8 @@ export interface SubmitRecordBody {
   planned_future_work?: string | null
   task_results: TaskResult[]
   parts: PartReplaced[]
+  /** When the work was done (Alaska time, YYYY-MM-DDTHH:mm). Omit for "now". */
+  performed_at?: string | null
 }
 
 export interface FleetUnitType {

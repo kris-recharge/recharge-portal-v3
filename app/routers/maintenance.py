@@ -21,7 +21,7 @@ from __future__ import annotations
 
 import calendar
 import json
-from datetime import date, datetime, timezone
+from datetime import date, datetime, timedelta, timezone
 from typing import Annotated, Any
 from zoneinfo import ZoneInfo
 
@@ -478,6 +478,7 @@ async def maintenance_unit_detail(charger_id: str, user: CurrentUser):
                 mr.hyperdoc_submitted,
                 mr.hyperdoc_submitted_at,
                 mr.pm_template_version,
+                mr.created_at,
                 s.name AS site_name
             FROM maintenance_records mr
             LEFT JOIN sites s ON s.id = mr.site_id
@@ -549,6 +550,7 @@ async def maintenance_unit_detail(charger_id: str, user: CurrentUser):
             "hyperdoc_submitted": r["hyperdoc_submitted"],
             "hyperdoc_submitted_at": _fmt(r["hyperdoc_submitted_at"]),
             "pm_template_version": r["pm_template_version"],
+            "created_at": _fmt(r["created_at"]),
             "site_name": r["site_name"],
             "parts": parts_by_record.get(r["id"], []),
         })
@@ -756,6 +758,27 @@ class SubmitRecordBody(BaseModel):
     planned_future_work: str | None = None
     task_results: list[TaskResult] = []
     parts: list[PartReplaced] = []
+    # When the work was done, for records logged after the fact. ISO date-time;
+    # without an offset it is read as Alaska time. Omitted → the server's NOW().
+    performed_at: str | None = None
+
+
+# Small allowance for a client clock that runs a little ahead of the server.
+_FUTURE_SKEW = timedelta(minutes=5)
+
+
+def _parse_performed_at(value: str | None) -> datetime | None:
+    if not value:
+        return None
+    try:
+        dt = datetime.fromisoformat(value)
+    except ValueError:
+        raise HTTPException(400, "performed_at must be an ISO date-time, e.g. 2026-11-20T14:30")
+    if dt.tzinfo is None:
+        dt = dt.replace(tzinfo=_AK_TZ)
+    if dt > datetime.now(timezone.utc) + _FUTURE_SKEW:
+        raise HTTPException(400, "performed_at cannot be in the future")
+    return dt
 
 
 @router.post("/api/maintenance/records", status_code=201)
@@ -766,6 +789,7 @@ async def submit_record(body: SubmitRecordBody, user: PmSubmitter):
         raise HTTPException(400, "labor_rate must be ≥ 0")
     for p in body.parts:
         _validate_part(p)
+    performed_at = _parse_performed_at(body.performed_at)
 
     async with acquire() as conn:
         # Verify charger exists and get site_id
@@ -799,14 +823,16 @@ async def submit_record(body: SubmitRecordBody, user: PmSubmitter):
                  technician_name, technician_user_id,
                  work_description, onsite_hours, mobilized_hours,
                  additional_work_needed, planned_future_work,
-                 hyperdoc_required, created_by, labor_rate)
+                 hyperdoc_required, created_by, labor_rate,
+                 record_timestamp)
             VALUES ($1::uuid, $2::uuid, $3,
                     $4::uuid, $5,
                     $6, $7,
                     $8, $9::uuid,
                     $10, $11, $12,
                     $13, $14,
-                    $15, $16::uuid, $17)
+                    $15, $16::uuid, $17,
+                    COALESCE($18::timestamptz, NOW()))
             RETURNING id::text, record_timestamp
             """,
             body.charger_id,
@@ -826,6 +852,7 @@ async def submit_record(body: SubmitRecordBody, user: PmSubmitter):
             hyperdoc_req,
             user.user_id,
             body.labor_rate,
+            performed_at,
         )
 
         record_id = record["id"]

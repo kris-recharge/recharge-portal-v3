@@ -75,6 +75,61 @@ function fmtDateTime(iso: string | null | undefined): string {
   })
 }
 
+// Current Alaska wall-clock time as a datetime-local value (YYYY-MM-DDTHH:mm).
+function akNowLocal(): string {
+  const parts = Object.fromEntries(
+    new Intl.DateTimeFormat('en-CA', {
+      timeZone: 'America/Anchorage', hourCycle: 'h23',
+      year: 'numeric', month: '2-digit', day: '2-digit', hour: '2-digit', minute: '2-digit',
+    }).formatToParts(new Date()).map(p => [p.type, p.value]),
+  )
+  return `${parts.year}-${parts.month}-${parts.day}T${parts.hour}:${parts.minute}`
+}
+
+// True when a record was entered more than an hour after the work it describes.
+function loggedLater(r: MaintenanceRecord): boolean {
+  if (!r.created_at) return false
+  return new Date(r.created_at).getTime() - new Date(r.record_timestamp).getTime() > 60 * 60 * 1000
+}
+
+/**
+ * When the work was done. Defaults to now; editing it backdates the record.
+ * `value` is null until the user changes it, so an untouched form is stamped
+ * by the server at submit time rather than at the moment the form opened.
+ */
+function PerformedAtField({ value, onChange }: { value: string | null; onChange: (v: string | null) => void }) {
+  const [opened] = useState(akNowLocal)
+  const max = akNowLocal()
+  const tooLate = value != null && value > max
+  return (
+    <FormField label="Date & Time of Work (Alaska)">
+      <div className="flex items-center gap-2">
+        <input
+          type="datetime-local"
+          value={value ?? opened}
+          max={max}
+          onChange={e => onChange(e.target.value || null)}
+          className="input-base w-full"
+        />
+        {value != null && (
+          <button
+            type="button"
+            onClick={() => onChange(null)}
+            className="text-xs text-blue-600 hover:text-blue-800 whitespace-nowrap"
+          >
+            Reset to now
+          </button>
+        )}
+      </div>
+      <p className={`text-xs mt-1 ${tooLate ? 'text-red-500' : 'text-gray-400'}`}>
+        {tooLate ? 'Cannot be in the future.'
+          : value != null ? 'Backdated: the record will show this time. Entry time is kept for audit.'
+          : 'Defaults to now. Change it to log past work.'}
+      </p>
+    </FormField>
+  )
+}
+
 function pmDueColor(dueDate: string | null, overdue: boolean): string {
   if (!dueDate) return 'text-gray-400'
   if (overdue) return 'text-red-600'
@@ -451,6 +506,7 @@ function PMForm({ chargerId, chargerName, pmType, technicianName, hyperdocRequir
   const [notes, setNotes]                   = useState('')
   const [laborRate, setLaborRate]           = useState('0')
   const [parts, setParts]                   = useState<PartLine[]>([])
+  const [performedAt, setPerformedAt]       = useState<string | null>(null)
   const [submitErr, setSubmitErr]           = useState<string | null>(null)
 
   const mutation = useMutation({
@@ -487,6 +543,7 @@ function PMForm({ chargerId, chargerName, pmType, technicianName, hyperdocRequir
   [taskResults, tmpl])
 
   const canSubmit = !!technician.trim() && (!addlWork || !!plannedWork.trim())
+    && (performedAt == null || performedAt <= akNowLocal())
 
   function updateTask(taskId: string, update: Partial<TaskResult>) {
     setTaskResults(prev => ({
@@ -518,6 +575,7 @@ function PMForm({ chargerId, chargerName, pmType, technicianName, hyperdocRequir
       planned_future_work:   addlWork ? plannedWork.trim() : null,
       task_results:          Object.values(taskResults),
       parts:                 toPayload(parts),
+      performed_at:          performedAt,
     })
   }
 
@@ -538,7 +596,7 @@ function PMForm({ chargerId, chargerName, pmType, technicianName, hyperdocRequir
               {PM_TYPE_LABELS[`pm_${pmType}`] ?? 'PM Form'} — {chargerName}
             </h3>
             <p className="text-xs text-gray-400 mt-0.5">
-              Timestamp will be server-generated at submission and cannot be modified.
+              Timestamp defaults to submission time; set Date &amp; Time below to log past work. It cannot be changed after saving.
             </p>
           </div>
           <button onClick={onClose} className="text-gray-400 hover:text-gray-600 transition-colors">
@@ -591,6 +649,7 @@ function PMForm({ chargerId, chargerName, pmType, technicianName, hyperdocRequir
                 />
               </FormField>
             </div>
+            <PerformedAtField value={performedAt} onChange={setPerformedAt} />
             <div className="grid grid-cols-3 gap-4">
               <FormField label="Onsite Hours">
                 <input
@@ -895,6 +954,7 @@ function LogRepairModal({ chargerId, chargerName, technicianName, onClose, onSub
   const [laborRate, setLaborRate]           = useState('0')
   const [parts, setParts]                  = useState<PartLine[]>([])
   const [result, setResult]                = useState<'pass' | 'conditional' | 'fail'>('pass')
+  const [performedAt, setPerformedAt]      = useState<string | null>(null)
   const [submitErr, setSubmitErr]          = useState<string | null>(null)
 
   const mutation = useMutation({
@@ -921,10 +981,12 @@ function LogRepairModal({ chargerId, chargerName, technicianName, onClose, onSub
       planned_future_work: addlWork ? plannedWork.trim() : null,
       task_results: [],
       parts: toPayload(parts),
+      performed_at: performedAt,
     })
   }
 
   const canSubmit = !!technician.trim() && !!description.trim() && (!addlWork || !!plannedWork.trim())
+    && (performedAt == null || performedAt <= akNowLocal())
 
   return (
     <div className="fixed inset-0 z-50 flex items-center justify-center bg-black/40 overflow-y-auto py-6 px-4">
@@ -950,6 +1012,8 @@ function LogRepairModal({ chargerId, chargerName, technicianName, onClose, onSub
           <FormField label="Technician *">
             <input value={technician} onChange={e => setTechnician(e.target.value)} className="input-base w-full" />
           </FormField>
+
+          <PerformedAtField value={performedAt} onChange={setPerformedAt} />
 
           <div className="grid grid-cols-3 gap-3">
             <FormField label="Onsite Hours">
@@ -1497,6 +1561,11 @@ function RecordRow({ record: r, chargerId, isAdmin, expanded, onToggle }: {
 
       {expanded && (
         <div className="px-5 pb-4 space-y-2 text-sm bg-gray-50 border-t border-gray-100">
+          {loggedLater(r) && (
+            <p className="text-xs text-gray-400 pt-3 flex items-center gap-1">
+              <Clock size={11} /> Logged later, on {fmtDateTime(r.created_at)}
+            </p>
+          )}
           {r.work_description && (
             <p className="text-gray-600 text-xs pt-3">{r.work_description}</p>
           )}

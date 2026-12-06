@@ -214,6 +214,7 @@ portal is unaffected).
 |---|---|
 | `20261120_admin_deadlines.sql` | 2026-11-20 |
 | `20261121_deadline_business_day_roll.sql` | 2026-11-20 (with seed `app/seeds/20261121_recurring_deadlines.sql`) |
+| `20261206_deadline_report_kind.sql` | 2026-12-06 (with seed `app/seeds/20261206_alyeska_passthrough.sql`) |
 
 One-off data seeds live in `app/seeds/` (not migrations). Run each once in the
 SQL editor after the migrations it needs; they skip rows that already exist.

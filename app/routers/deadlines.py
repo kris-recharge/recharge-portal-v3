@@ -14,6 +14,8 @@ Routes (all under /api/admin/deadlines):
   POST   /{id}/schedule   {scheduled_on}          payment scheduled
   POST   /{id}/snooze     {until | null}          quiet alerts until a date (Phase 2)
   DELETE /{id}                                    soft delete → status 'cancelled'
+  GET    /{id}/report/summary                     a report deadline's totals (Alyeska Tire passthrough)
+  GET    /{id}/report                             … and its workbook (xlsx)
 """
 
 from __future__ import annotations
@@ -27,7 +29,9 @@ from fastapi import APIRouter, Depends, HTTPException, Query, status
 from pydantic import BaseModel, Field, field_validator
 
 from ..auth import CurrentUser, PortalUser, is_staff
+from .. import passthrough
 from ..config import DEV_BYPASS_AUTH
+from ..constants import display_name
 from ..db import acquire
 from ..deadline_logic import (
     action_date, add_business_days, days_remaining, next_business_day, next_due_date, today_ak,
@@ -156,7 +160,7 @@ class SnoozeBody(BaseModel):
 
 _COLS = (
     "id::text, series_id::text, title, category, vendor, amount, due_date, notes, link_url, "
-    "document_url, lead_business_days, anchor_day, roll_to_business_day, "
+    "document_url, lead_business_days, anchor_day, roll_to_business_day, report_kind, "
     "external_ref, status, scheduled_on, completed_at, snoozed_until, recurrence, alert_offsets, "
     "source, created_by, created_at, updated_at"
 )
@@ -362,10 +366,14 @@ async def complete_deadline(deadline_id: str, _: StaffUser):
                     INSERT INTO admin_deadlines
                       (series_id, title, category, vendor, amount, due_date, notes, link_url,
                        recurrence, alert_offsets, lead_business_days, source, created_by,
-                       anchor_day, roll_to_business_day)
-                    SELECT series_id, title, category, vendor, amount, $2, notes, link_url,
+                       anchor_day, roll_to_business_day, report_kind)
+                    SELECT series_id, title, category, vendor,
+                           -- A report's amount is that month's total: the next
+                           -- month starts blank until its report is run.
+                           CASE WHEN report_kind IS NULL THEN amount END,
+                           $2, notes, link_url,
                            recurrence, alert_offsets, lead_business_days, 'recurrence', created_by,
-                           $3, roll_to_business_day
+                           $3, roll_to_business_day, report_kind
                     FROM admin_deadlines WHERE id = $1::uuid
                     ON CONFLICT (series_id, due_date) WHERE status <> 'cancelled' DO NOTHING
                     RETURNING {_COLS}
@@ -418,3 +426,52 @@ async def cancel_deadline(deadline_id: str, _: StaffUser):
                 deadline_id,
             )
     return _serialize(row, today_ak())
+
+
+# ── Reports (passthrough payments) ────────────────────────────────────────────
+
+async def _report_data(deadline_id: str, user: PortalUser):
+    from .export import collect_session_export
+
+    async with acquire() as conn:
+        row = await _fetch_one(conn, deadline_id)
+    report = passthrough.REPORTS.get(row["report_kind"] or "")
+    if report is None:
+        raise HTTPException(404, "This deadline has no report")
+    start, end = passthrough.usage_month(row["due_date"])
+    stations = passthrough.site_station_ids(report)
+    if not stations:
+        raise HTTPException(409, f"No chargers found at {report.site}")
+    data = await collect_session_export(user, start.isoformat(), end.isoformat(), stations)
+    return report, start, end, stations, data
+
+
+@router.get("/{deadline_id}/report/summary")
+async def report_summary(deadline_id: str, user: StaffUser):
+    report, start, end, stations, data = await _report_data(deadline_id, user)
+    return {
+        "kind": report.kind,
+        "client": report.client,
+        "site": report.site,
+        "evses": [display_name(s) for s in stations],
+        "period_start": start.isoformat(),
+        "period_end": end.isoformat(),
+        "month_label": f"{start:%B %Y}",
+        # Before the month is over the totals are still growing.
+        "month_complete": today_ak() > end,
+        "filename": passthrough.file_stem(report, start) + ".xlsx",
+        "recipients": [{"name": n, "email": e} for n, e in report.recipients],
+        "payment": report.payment,
+        "ocpp_fee_rate": float(report.ocpp_fee_rate),
+        "stripe_fee_rate": float(report.stripe_fee_rate),
+        **passthrough.totals(report, data.session_rows),
+    }
+
+
+@router.get("/{deadline_id}/report")
+async def report_workbook(deadline_id: str, user: StaffUser):
+    from .export import xlsx_response
+
+    report, start, end, _, data = await _report_data(deadline_id, user)
+    wb = passthrough.build_workbook(report, data, start, end)
+    return xlsx_response(wb, passthrough.file_stem(report, start))

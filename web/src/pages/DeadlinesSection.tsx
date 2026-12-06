@@ -12,14 +12,15 @@
 import { useEffect, useState } from 'react'
 import { useQuery, useMutation, useQueryClient } from '@tanstack/react-query'
 import {
-  AlertTriangle, CalendarClock, Check, DollarSign, ExternalLink, FileText, Mail, Pencil,
-  Plus, Repeat, RotateCcw, Trash2, BellOff, X,
+  AlertTriangle, CalendarClock, Check, DollarSign, Download, ExternalLink, FileSpreadsheet,
+  FileText, Mail, Pencil, Plus, Repeat, RotateCcw, Send, Trash2, BellOff, X,
 } from 'lucide-react'
 import {
   fetchDeadlines, createDeadline, updateDeadline, completeDeadline,
   scheduleDeadline, snoozeDeadline, cancelDeadline,
+  fetchDeadlineReportSummary, downloadDeadlineReport,
   type Deadline, type DeadlineCategory, type DeadlineInput,
-  type DeadlineRecurrence, type DeadlineStatus,
+  type DeadlineRecurrence, type DeadlineReportSummary, type DeadlineStatus,
 } from '../lib/api'
 
 // ── Labels ────────────────────────────────────────────────────────────────────
@@ -390,6 +391,135 @@ function DeadlineForm({ initial, onDone }: { initial?: Deadline; onDone: () => v
   )
 }
 
+// ── Report panel (passthrough payments) ───────────────────────────────────────
+
+function pct(rate: number): string {
+  return `${+(rate * 100).toFixed(2)}%`
+}
+
+/** A draft in the user's mail app. Nothing is sent until they press Send. */
+function reportMailto(r: DeadlineReportSummary): string {
+  const to = r.recipients.map(x => x.email).join(',')
+  const subject = `ReCharge Alaska charging report: ${r.month_label}`
+  const body = [
+    'Hello,',
+    '',
+    `Attached is ReCharge Alaska's charging report for ${r.month_label} at ${r.site}`
+      + (r.evses.length ? ` (${r.evses.join(', ')}).` : '.'),
+    '',
+    `Completed sessions: ${r.completed_sessions}`,
+    `Gross revenue: ${fmtUsd(r.gross)}`,
+    `OCPP processing fees (${pct(r.ocpp_fee_rate)}): ${fmtUsd(r.ocpp_fees)}`,
+    `Stripe fees (${pct(r.stripe_fee_rate)}): ${fmtUsd(r.stripe_fees)}`,
+    `Net to ${r.client}: ${fmtUsd(r.net)}`,
+    '',
+    `We're sending a ${r.payment} for ${fmtUsd(r.net)}.`,
+    '',
+    'Thank you,',
+    'ReCharge Alaska',
+  ].join('\n')
+  return `mailto:${to}?subject=${encodeURIComponent(subject)}&body=${encodeURIComponent(body)}`
+}
+
+function ReportPanel({ item }: { item: Deadline }) {
+  const qc = useQueryClient()
+  const live = item.status === 'open' || item.status === 'scheduled'
+  // History items load on request: each summary runs the month's session query.
+  const [open, setOpen] = useState(live)
+  const [busy, setBusy] = useState(false)
+  const [err, setErr] = useState('')
+  const q = useQuery({
+    queryKey: ['deadline-report', item.id, item.due_date],
+    queryFn: () => fetchDeadlineReportSummary(item.id),
+    enabled: open,
+    staleTime: 5 * 60_000,
+  })
+  const setAmount = useMutation({
+    mutationFn: (amount: number) => updateDeadline(item.id, { amount }),
+    onSuccess: () => qc.invalidateQueries({ queryKey: ['deadlines'] }),
+    onError: () => setErr('Couldn’t save the amount — try again'),
+  })
+
+  async function download(): Promise<boolean> {
+    if (!q.data) return false
+    setBusy(true); setErr('')
+    try {
+      await downloadDeadlineReport(item.id, q.data.filename)
+      return true
+    } catch {
+      setErr('Report download failed — try again')
+      return false
+    } finally {
+      setBusy(false)
+    }
+  }
+
+  async function emailDraft() {
+    if (!q.data) return
+    // Download first so the file is in Downloads, ready to attach.
+    if (await download()) window.location.href = reportMailto(q.data)
+  }
+
+  if (!open) {
+    return (
+      <button className={`${btnAction} bg-gray-100 text-gray-600 hover:bg-gray-200`} onClick={() => setOpen(true)}>
+        <FileSpreadsheet size={12} /> Show report
+      </button>
+    )
+  }
+
+  const r = q.data
+  return (
+    <div className="bg-blue-50/50 border border-blue-100 rounded-lg p-2.5 space-y-1.5 text-xs">
+      {q.isLoading && <p className="text-gray-400">Adding up last month’s sessions…</p>}
+      {q.isError && <p className="text-red-600">Couldn’t build the report.</p>}
+      {r && (
+        <>
+          <p className="font-semibold text-gray-800 flex flex-wrap items-center gap-x-1.5 gap-y-0.5">
+            <FileSpreadsheet size={13} className="text-blue-600 shrink-0" />
+            {r.month_label} usage · {r.site}
+            {!r.month_complete && (
+              <span className="px-1.5 py-0.5 rounded-full text-[10px] font-medium bg-amber-50 text-amber-700 border border-amber-200">
+                Month still running
+              </span>
+            )}
+          </p>
+          <div className="grid grid-cols-2 sm:grid-cols-5 gap-x-3 gap-y-1 tabular-nums">
+            <div><span className="block text-gray-400">Sessions</span>{r.completed_sessions}</div>
+            <div><span className="block text-gray-400">Gross</span>{fmtUsd(r.gross)}</div>
+            <div><span className="block text-gray-400">OCPP {pct(r.ocpp_fee_rate)}</span>−{fmtUsd(r.ocpp_fees)}</div>
+            <div><span className="block text-gray-400">Stripe {pct(r.stripe_fee_rate)}</span>−{fmtUsd(r.stripe_fees)}</div>
+            <div><span className="block text-gray-400">Net to {r.client}</span>
+              <span className="font-bold text-gray-900">{fmtUsd(r.net)}</span></div>
+          </div>
+          <p className="text-gray-500 break-words">
+            Pay {fmtUsd(r.net)} by {r.payment}. Email to{' '}
+            {r.recipients.map(x => `${x.name} <${x.email}>`).join(', ')}
+          </p>
+          <div className="flex flex-wrap gap-1.5 pt-0.5">
+            <button className={`${btnAction} bg-blue-600 text-white hover:bg-blue-700`}
+                    disabled={busy} onClick={download}>
+              <Download size={12} /> {busy ? 'Building…' : 'Download report'}
+            </button>
+            <button className={`${btnAction} bg-blue-50 text-blue-700 hover:bg-blue-100`}
+                    disabled={busy} onClick={emailDraft}
+                    title="Downloads the report, then opens a draft in your mail app to attach it to">
+              <Send size={12} /> Email draft
+            </button>
+            {live && item.amount !== r.net && (
+              <button className={`${btnAction} bg-gray-100 text-gray-600 hover:bg-gray-200`}
+                      disabled={setAmount.isPending} onClick={() => setAmount.mutate(r.net)}>
+                <DollarSign size={12} /> Set amount to {fmtUsd(r.net)}
+              </button>
+            )}
+          </div>
+        </>
+      )}
+      {err && <p className="text-red-600">{err}</p>}
+    </div>
+  )
+}
+
 // ── One row ───────────────────────────────────────────────────────────────────
 
 function DeadlineRow({ item, today, onEdit }: { item: Deadline; today: string; onEdit: () => void }) {
@@ -486,6 +616,8 @@ function DeadlineRow({ item, today, onEdit }: { item: Deadline; today: string; o
         )}
 
         {item.notes && <p className="text-xs text-gray-500 whitespace-pre-line break-words">{item.notes}</p>}
+
+        {item.report_kind && item.status !== 'cancelled' && <ReportPanel item={item} />}
 
         {/* Actions */}
         <div className="flex flex-wrap gap-1.5 pt-0.5">

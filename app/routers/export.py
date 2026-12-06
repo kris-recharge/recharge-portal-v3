@@ -11,13 +11,14 @@ from __future__ import annotations
 import math
 import io
 import re
+from dataclasses import dataclass
 from datetime import datetime, timezone
 from zoneinfo import ZoneInfo
 
 from fastapi import APIRouter, Query
 from fastapi.responses import StreamingResponse
 
-from ..auth import CurrentUser, filter_evse_ids
+from ..auth import CurrentUser, PortalUser, filter_evse_ids
 from ..config import DEV_BYPASS_AUTH
 from ..constants import connector_type_for, display_name, get_all_station_ids, location_label
 from ..db import acquire
@@ -58,6 +59,19 @@ def _pct(val) -> str:
     return f"{float(val):.0f}%"
 
 
+@dataclass
+class SessionExport:
+    """The rows of the sessions export, before they are written to a workbook.
+    Shared with the Alyeska Tire passthrough report (app/passthrough.py), so the
+    report's Sessions sheet is exactly what the Export tab produces."""
+    session_columns: list[str]
+    session_rows: list[list]
+    fault_columns: list[str]
+    fault_rows: list[list]
+    utility_columns: list[str]
+    utility_rows: list[list]
+
+
 @router.get("")
 async def export_sessions(
     user: CurrentUser,
@@ -66,6 +80,26 @@ async def export_sessions(
     station_id: list[str] | None = Query(None),
     format: str = Query("xlsx", pattern="^(xlsx)$"),  # v3.2: CSV removed, xlsx only
 ):
+    data = await collect_session_export(user, start_date, end_date, station_id)
+    return xlsx_response(session_export_workbook(data), f"sessions_{start_date}_to_{end_date}")
+
+
+def xlsx_response(wb, filename: str) -> StreamingResponse:
+    buf = io.BytesIO()
+    wb.save(buf)
+    buf.seek(0)
+    return StreamingResponse(
+        buf,
+        media_type="application/vnd.openxmlformats-officedocument.spreadsheetml.sheet",
+        headers={"Content-Disposition": f'attachment; filename="{filename}.xlsx"'},
+    )
+
+
+async def collect_session_export(
+    user: PortalUser, start_date: str, end_date: str, station_id: list[str] | None,
+) -> SessionExport:
+    """Sessions, vendor faults and utility reads for a date range (Alaska dates,
+    both inclusive), limited to the EVSEs this user may see."""
     all_ids = get_all_station_ids()
     allowed = filter_evse_ids(all_ids, user.allowed_evse_ids)
     if station_id:
@@ -769,9 +803,18 @@ async def export_sessions(
             eff,
         ])
 
-    filename = f"sessions_{start_date}_to_{end_date}"
+    return SessionExport(
+        session_columns, data_rows, fault_columns, fault_data, utility_columns, utility_data,
+    )
 
-    # ── XLSX: two sheets (v3.2: CSV option removed) ───────────────────────────
+
+def session_export_workbook(data: SessionExport):
+    """The Export tab's workbook: Sessions, Vendor Faults, Utility Reads."""
+    session_columns, data_rows = data.session_columns, data.session_rows
+    fault_columns, fault_data = data.fault_columns, data.fault_rows
+    utility_columns, utility_data = data.utility_columns, data.utility_rows
+
+    # ── XLSX: three sheets (v3.2: CSV option removed) ─────────────────────────
     import openpyxl
 
     wb = openpyxl.Workbook()
@@ -805,14 +848,7 @@ async def export_sessions(
     for cell in ws3["A"][1:]:
         cell.number_format = "m/dd/yy"
 
-    buf = io.BytesIO()
-    wb.save(buf)
-    buf.seek(0)
-    return StreamingResponse(
-        buf,
-        media_type="application/vnd.openxmlformats-officedocument.spreadsheetml.sheet",
-        headers={"Content-Disposition": f'attachment; filename="{filename}.xlsx"'},
-    )
+    return wb
 
 
 # ── Maintenance Activities export (v3.2) ──────────────────────────────────────

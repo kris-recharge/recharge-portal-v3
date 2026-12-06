@@ -5,6 +5,7 @@ psycopg[binary]==3.2.13
 python-dotenv==1.0.1
 pydantic==2.10.3
 openpyxl==3.1.5
+Pillow==11.3.0  # openpyxl needs it to put the logo in the Alyeska Tire report
 httpx==0.28.1
 apscheduler==3.10.4
 pywebpush==2.1.2

@@ -994,6 +994,8 @@ export interface Deadline {
   roll_to_business_day: boolean
   /** Day of the month a recurring series is meant to fall on. */
   anchor_day: number | null
+  /** A report the server builds for this deadline's period (Report / Email buttons). */
+  report_kind: 'alyeska_passthrough' | null
   /** When it must be DONE: the mail-by date for a check, else the due date. */
   action_date: string
   days_remaining: number      // to action_date, against today in Anchorage
@@ -1052,3 +1054,55 @@ export const snoozeDeadline = (id: string, until: string | null) =>
 
 export const cancelDeadline = (id: string) =>
   apiFetch<Deadline>(`/api/admin/deadlines/${id}`, { method: 'DELETE' })
+
+/** A passthrough deadline's month: what ReCharge owes the site host. */
+export interface DeadlineReportSummary {
+  kind: string
+  client: string
+  site: string
+  evses: string[]
+  period_start: string
+  period_end: string
+  month_label: string        // "November 2026"
+  month_complete: boolean    // false while the month is still running
+  filename: string           // "Alyeska Tire 202611.xlsx"
+  recipients: { name: string; email: string }[]
+  payment: string
+  ocpp_fee_rate: number
+  stripe_fee_rate: number
+  completed_sessions: number
+  gross: number
+  returned: number
+  ocpp_fees: number
+  stripe_fees: number
+  net: number
+}
+
+export const fetchDeadlineReportSummary = (id: string) =>
+  apiFetch<DeadlineReportSummary>(`/api/admin/deadlines/${id}/report/summary`)
+
+/** Download a deadline's report workbook under `filename`. */
+export async function downloadDeadlineReport(id: string, filename: string): Promise<void> {
+  const path = `/api/admin/deadlines/${id}/report`
+  const { data: { session } } = await supabase.auth.getSession()
+  let res = await fetch(`${BASE}${path}`, {
+    headers: session?.access_token ? { Authorization: `Bearer ${session.access_token}` } : {},
+  })
+  if (res.status === 401) {
+    const { data: refreshed } = await supabase.auth.refreshSession()
+    if (refreshed?.session?.access_token) {
+      res = await fetch(`${BASE}${path}`, {
+        headers: { Authorization: `Bearer ${refreshed.session.access_token}` },
+      })
+    }
+  }
+  if (!res.ok) throw new Error(`API error ${res.status}: ${path}`)
+  const blob = await res.blob()
+  const link = document.createElement('a')
+  link.href = URL.createObjectURL(blob)
+  link.download = filename
+  document.body.appendChild(link)
+  link.click()
+  document.body.removeChild(link)
+  URL.revokeObjectURL(link.href)
+}

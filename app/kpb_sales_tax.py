@@ -19,6 +19,9 @@ from .constants import get_all_station_ids, location_label
 
 KIND = "kpb_sales_tax"
 
+# Where the return is filed and paid (KPB's online sales tax portal).
+FILING_URL = "https://salestax.kpb.us/"
+
 # Case-insensitive pieces of a sites.name that put the site in the borough.
 KPB_SITE_NAMES = ("Cooper Landing", "Moose Pass")
 

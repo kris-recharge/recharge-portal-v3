@@ -141,6 +141,7 @@ def test_period_without_totals_skips_the_session_query(staff, db):
     s = staff.get(f"/api/admin/deadlines/{it['id']}/report/summary?totals=false").json()
     assert (s["quarter_label"], s["period_start"], s["period_end"], s["filename"], s["totals"]) == (
         "Q4 2026", "2026-10-01", "2026-12-31", "KPB Sales Tax 2026 Q4.xlsx", None)
+    assert s["filing_url"] == "https://salestax.kpb.us/"  # the seeded deadline's link
     assert staff.calls == []
 
 

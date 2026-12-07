@@ -1090,6 +1090,8 @@ export interface KpbReportSummary {
   quarter_complete: boolean   // false while the quarter is still running
   filename: string            // "KPB Sales Tax 2026 Q4.xlsx"
   sites: string[]
+  /** Where the return is filed: the deadline's link, else https://salestax.kpb.us/ */
+  filing_url: string
   /** Only when asked for: the quarter's session query takes a few seconds. */
   totals: {
     completed_sessions: number

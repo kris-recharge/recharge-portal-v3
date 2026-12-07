@@ -479,6 +479,8 @@ async def report_summary(deadline_id: str, user: StaffUser, totals: bool = True)
             "quarter_complete": complete,
             "filename": kpb_sales_tax.file_stem(start) + ".xlsx",
             "sites": kpb_sales_tax.sites(stations),
+            # The deadline's own link if it has one, else KPB's portal.
+            "filing_url": row["link_url"] or kpb_sales_tax.FILING_URL,
             "totals": None,
         }
         if totals:

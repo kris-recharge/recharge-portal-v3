@@ -587,6 +587,10 @@ function KpbReportPanel({ item }: { item: Deadline }) {
                     disabled={busy} onClick={download}>
               <Download size={12} /> {busy ? 'Building…' : 'Download report'}
             </button>
+            <a href={r.filing_url} target="_blank" rel="noopener noreferrer"
+               className={`${btnAction} bg-blue-50 text-blue-700 hover:bg-blue-100`}>
+              <ExternalLink size={12} /> KPB sales tax site
+            </a>
             {!withTotals && (
               <button className={`${btnAction} bg-gray-100 text-gray-600 hover:bg-gray-200`}
                       onClick={() => setWithTotals(true)}>
@@ -709,7 +713,7 @@ function DeadlineRow({ item, today, onEdit }: { item: Deadline; today: string; o
               <FileText size={12} /> Invoice
             </a>
           )}
-          {item.link_url && (
+          {item.link_url && item.report_kind !== 'kpb_sales_tax' && (
             <a href={item.link_url} target="_blank" rel="noopener noreferrer"
                className={`${btnAction} bg-blue-50 text-blue-700 hover:bg-blue-100`}>
               <ExternalLink size={12} /> {item.category === 'payable' ? 'Pay' : 'Open link'}

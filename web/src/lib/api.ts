@@ -995,7 +995,7 @@ export interface Deadline {
   /** Day of the month a recurring series is meant to fall on. */
   anchor_day: number | null
   /** A report the server builds for this deadline's period (Report / Email buttons). */
-  report_kind: 'alyeska_passthrough' | null
+  report_kind: 'alyeska_passthrough' | 'kpb_sales_tax' | null
   /** When it must be DONE: the mail-by date for a check, else the due date. */
   action_date: string
   days_remaining: number      // to action_date, against today in Anchorage
@@ -1080,6 +1080,26 @@ export interface DeadlineReportSummary {
 
 export const fetchDeadlineReportSummary = (id: string) =>
   apiFetch<DeadlineReportSummary>(`/api/admin/deadlines/${id}/report/summary`)
+
+/** The KPB sales tax deadline's quarter: every session at a KPB site. */
+export interface KpbReportSummary {
+  kind: 'kpb_sales_tax'
+  period_start: string
+  period_end: string
+  quarter_label: string       // "Q4 2026"
+  quarter_complete: boolean   // false while the quarter is still running
+  filename: string            // "KPB Sales Tax 2026 Q4.xlsx"
+  sites: string[]
+  /** Only when asked for: the quarter's session query takes a few seconds. */
+  totals: {
+    completed_sessions: number
+    revenue: number
+    by_site: { site: string; completed_sessions: number; revenue: number }[]
+  } | null
+}
+
+export const fetchKpbReportSummary = (id: string, withTotals: boolean) =>
+  apiFetch<KpbReportSummary>(`/api/admin/deadlines/${id}/report/summary?totals=${withTotals}`)
 
 /** Download a deadline's report workbook under `filename`. */
 export async function downloadDeadlineReport(id: string, filename: string): Promise<void> {

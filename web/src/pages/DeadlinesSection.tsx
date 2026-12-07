@@ -18,7 +18,7 @@ import {
 import {
   fetchDeadlines, createDeadline, updateDeadline, completeDeadline,
   scheduleDeadline, snoozeDeadline, cancelDeadline,
-  fetchDeadlineReportSummary, downloadDeadlineReport,
+  fetchDeadlineReportSummary, fetchKpbReportSummary, downloadDeadlineReport,
   type Deadline, type DeadlineCategory, type DeadlineInput,
   type DeadlineRecurrence, type DeadlineReportSummary, type DeadlineStatus,
 } from '../lib/api'
@@ -520,6 +520,87 @@ function ReportPanel({ item }: { item: Deadline }) {
   )
 }
 
+/** KPB sales tax: the quarter's sessions at KPB sites, as a download. Totals
+ *  load on request, since a quarter takes a few seconds to add up. */
+function KpbReportPanel({ item }: { item: Deadline }) {
+  const [withTotals, setWithTotals] = useState(false)
+  const [busy, setBusy] = useState(false)
+  const [err, setErr] = useState('')
+  const period = useQuery({
+    queryKey: ['deadline-report', item.id, item.due_date, 'period'],
+    queryFn: () => fetchKpbReportSummary(item.id, false),
+    staleTime: 60 * 60_000,
+  })
+  const full = useQuery({
+    queryKey: ['deadline-report', item.id, item.due_date, 'totals'],
+    queryFn: () => fetchKpbReportSummary(item.id, true),
+    enabled: withTotals,
+    staleTime: 5 * 60_000,
+  })
+  const r = full.data ?? period.data
+  const t = full.data?.totals
+
+  async function download() {
+    if (!r) return
+    setBusy(true); setErr('')
+    try {
+      await downloadDeadlineReport(item.id, r.filename)
+    } catch {
+      setErr('Report download failed — try again')
+    } finally {
+      setBusy(false)
+    }
+  }
+
+  return (
+    <div className="bg-blue-50/50 border border-blue-100 rounded-lg p-2.5 space-y-1.5 text-xs">
+      {period.isError && <p className="text-red-600">Couldn’t load the report.</p>}
+      {r && (
+        <>
+          <p className="font-semibold text-gray-800 flex flex-wrap items-center gap-x-1.5 gap-y-0.5">
+            <FileSpreadsheet size={13} className="text-blue-600 shrink-0" />
+            {r.quarter_label} sessions · {fmtDay(r.period_start, false)} – {fmtDay(r.period_end)}
+            {!r.quarter_complete && (
+              <span className="px-1.5 py-0.5 rounded-full text-[10px] font-medium bg-amber-50 text-amber-700 border border-amber-200">
+                Quarter still running
+              </span>
+            )}
+          </p>
+          <p className="text-gray-500 break-words">
+            Every session at {r.sites.join(', ')}, with the revenue collected.
+          </p>
+          {withTotals && full.isLoading && <p className="text-gray-400">Adding up the quarter…</p>}
+          {full.isError && <p className="text-red-600">Couldn’t add up the quarter.</p>}
+          {t && (
+            <div className="grid grid-cols-2 sm:grid-cols-4 gap-x-3 gap-y-1 tabular-nums">
+              <div><span className="block text-gray-400">Sessions</span>{t.completed_sessions}</div>
+              <div><span className="block text-gray-400">Revenue collected</span>
+                <span className="font-bold text-gray-900">{fmtUsd(t.revenue)}</span></div>
+              {t.by_site.length > 1 && t.by_site.map(s => (
+                <div key={s.site}><span className="block text-gray-400 truncate">{s.site}</span>
+                  {fmtUsd(s.revenue)} · {s.completed_sessions}</div>
+              ))}
+            </div>
+          )}
+          <div className="flex flex-wrap gap-1.5 pt-0.5">
+            <button className={`${btnAction} bg-blue-600 text-white hover:bg-blue-700`}
+                    disabled={busy} onClick={download}>
+              <Download size={12} /> {busy ? 'Building…' : 'Download report'}
+            </button>
+            {!withTotals && (
+              <button className={`${btnAction} bg-gray-100 text-gray-600 hover:bg-gray-200`}
+                      onClick={() => setWithTotals(true)}>
+                <DollarSign size={12} /> Show totals
+              </button>
+            )}
+          </div>
+        </>
+      )}
+      {err && <p className="text-red-600">{err}</p>}
+    </div>
+  )
+}
+
 // ── One row ───────────────────────────────────────────────────────────────────
 
 function DeadlineRow({ item, today, onEdit }: { item: Deadline; today: string; onEdit: () => void }) {
@@ -617,7 +698,8 @@ function DeadlineRow({ item, today, onEdit }: { item: Deadline; today: string; o
 
         {item.notes && <p className="text-xs text-gray-500 whitespace-pre-line break-words">{item.notes}</p>}
 
-        {item.report_kind && item.status !== 'cancelled' && <ReportPanel item={item} />}
+        {item.report_kind === 'alyeska_passthrough' && item.status !== 'cancelled' && <ReportPanel item={item} />}
+        {item.report_kind === 'kpb_sales_tax' && item.status !== 'cancelled' && <KpbReportPanel item={item} />}
 
         {/* Actions */}
         <div className="flex flex-wrap gap-1.5 pt-0.5">

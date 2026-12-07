@@ -14,7 +14,7 @@ Routes (all under /api/admin/deadlines):
   POST   /{id}/schedule   {scheduled_on}          payment scheduled
   POST   /{id}/snooze     {until | null}          quiet alerts until a date (Phase 2)
   DELETE /{id}                                    soft delete → status 'cancelled'
-  GET    /{id}/report/summary                     a report deadline's totals (Alyeska Tire passthrough)
+  GET    /{id}/report/summary                     a report deadline's totals (Alyeska Tire, KPB sales tax)
   GET    /{id}/report                             … and its workbook (xlsx)
 """
 
@@ -29,7 +29,7 @@ from fastapi import APIRouter, Depends, HTTPException, Query, status
 from pydantic import BaseModel, Field, field_validator
 
 from ..auth import CurrentUser, PortalUser, is_staff
-from .. import passthrough
+from .. import kpb_sales_tax, passthrough
 from ..config import DEV_BYPASS_AUTH
 from ..constants import display_name
 from ..db import acquire
@@ -428,27 +428,66 @@ async def cancel_deadline(deadline_id: str, _: StaffUser):
     return _serialize(row, today_ak())
 
 
-# ── Reports (passthrough payments) ────────────────────────────────────────────
+# ── Reports ───────────────────────────────────────────────────────────────────
+# A deadline with a report_kind gets a summary and a workbook for the period it
+# covers: the month before for the Alyeska Tire passthrough (app/passthrough.py),
+# the calendar quarter for KPB sales tax (app/kpb_sales_tax.py).
 
-async def _report_data(deadline_id: str, user: PortalUser):
-    from .export import collect_session_export
-
+async def _report_deadline(deadline_id: str) -> asyncpg.Record:
     async with acquire() as conn:
         row = await _fetch_one(conn, deadline_id)
-    report = passthrough.REPORTS.get(row["report_kind"] or "")
-    if report is None:
+    if row["report_kind"] not in ("alyeska_passthrough", kpb_sales_tax.KIND):
         raise HTTPException(404, "This deadline has no report")
-    start, end = passthrough.usage_month(row["due_date"])
-    stations = passthrough.site_station_ids(report)
+    return row
+
+
+def _period_and_stations(row: asyncpg.Record) -> tuple[date, date, list[str]]:
+    if row["report_kind"] == kpb_sales_tax.KIND:
+        start, end = kpb_sales_tax.quarter_for(row["due_date"])
+        stations = kpb_sales_tax.station_ids()
+        where = "a KPB site"
+    else:
+        report = passthrough.REPORTS[row["report_kind"]]
+        start, end = passthrough.usage_month(row["due_date"])
+        stations = passthrough.site_station_ids(report)
+        where = report.site
     if not stations:
-        raise HTTPException(409, f"No chargers found at {report.site}")
-    data = await collect_session_export(user, start.isoformat(), end.isoformat(), stations)
-    return report, start, end, stations, data
+        raise HTTPException(409, f"No chargers found at {where}")
+    return start, end, stations
+
+
+async def _collect(user: PortalUser, start: date, end: date, stations: list[str]):
+    from .export import collect_session_export
+    return await collect_session_export(user, start.isoformat(), end.isoformat(), stations)
 
 
 @router.get("/{deadline_id}/report/summary")
-async def report_summary(deadline_id: str, user: StaffUser):
-    report, start, end, stations, data = await _report_data(deadline_id, user)
+async def report_summary(deadline_id: str, user: StaffUser, totals: bool = True):
+    """`totals=false` (KPB) returns just the period and file name, skipping the
+    session query, which takes a few seconds for a quarter."""
+    row = await _report_deadline(deadline_id)
+    start, end, stations = _period_and_stations(row)
+    # Before the period is over the totals are still growing.
+    complete = today_ak() > end
+
+    if row["report_kind"] == kpb_sales_tax.KIND:
+        out = {
+            "kind": kpb_sales_tax.KIND,
+            "period_start": start.isoformat(),
+            "period_end": end.isoformat(),
+            "quarter_label": kpb_sales_tax.quarter_label(start),
+            "quarter_complete": complete,
+            "filename": kpb_sales_tax.file_stem(start) + ".xlsx",
+            "sites": kpb_sales_tax.sites(stations),
+            "totals": None,
+        }
+        if totals:
+            data = await _collect(user, start, end, stations)
+            out["totals"] = kpb_sales_tax.totals(data.session_rows)
+        return out
+
+    report = passthrough.REPORTS[row["report_kind"]]
+    data = await _collect(user, start, end, stations)
     return {
         "kind": report.kind,
         "client": report.client,
@@ -457,8 +496,7 @@ async def report_summary(deadline_id: str, user: StaffUser):
         "period_start": start.isoformat(),
         "period_end": end.isoformat(),
         "month_label": f"{start:%B %Y}",
-        # Before the month is over the totals are still growing.
-        "month_complete": today_ak() > end,
+        "month_complete": complete,
         "filename": passthrough.file_stem(report, start) + ".xlsx",
         "recipients": [{"name": n, "email": e} for n, e in report.recipients],
         "payment": report.payment,
@@ -472,6 +510,11 @@ async def report_summary(deadline_id: str, user: StaffUser):
 async def report_workbook(deadline_id: str, user: StaffUser):
     from .export import xlsx_response
 
-    report, start, end, _, data = await _report_data(deadline_id, user)
+    row = await _report_deadline(deadline_id)
+    start, end, stations = _period_and_stations(row)
+    data = await _collect(user, start, end, stations)
+    if row["report_kind"] == kpb_sales_tax.KIND:
+        return xlsx_response(kpb_sales_tax.build_workbook(data), kpb_sales_tax.file_stem(start))
+    report = passthrough.REPORTS[row["report_kind"]]
     wb = passthrough.build_workbook(report, data, start, end)
     return xlsx_response(wb, passthrough.file_stem(report, start))

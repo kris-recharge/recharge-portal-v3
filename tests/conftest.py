@@ -43,6 +43,7 @@ MIGRATIONS = [_MIGRATIONS_DIR / n for n in (
     "20261120_admin_deadlines.sql",
     "20261121_deadline_business_day_roll.sql",
     "20261206_deadline_report_kind.sql",
+    "20261206_deadline_report_kind_kpb.sql",
 )]
 
 # Just enough of the portal's existing tables (and Supabase's auth schema) for

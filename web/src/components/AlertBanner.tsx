@@ -19,12 +19,15 @@ interface AlertItem {
   evse_name: string
   message: string
   timestamp_ak: string
+  /** A "back online" / "fault cleared" / "feed restored" notice, not a new problem. */
+  recovered?: boolean
 }
 
 const TYPE_LABELS: Record<string, string> = {
   offline_idle:       '⚠ Charger Offline',
   offline_mid_session:'⚠ Offline Mid-Session',
   fault:              '🔴 Fault Detected',
+  feed_down:          '📡 Data Feed',
   suspicious_vid:     '🔍 Suspicious VID',
   pm_due_14d:         '🔔 PM Due Soon',
   pm_overdue:         '⚠ PM Overdue',
@@ -112,11 +115,13 @@ export function AlertBanner() {
       {alerts.map(alert => (
         <div
           key={alert.id}
-          className="bg-white border border-red-200 shadow-lg rounded-xl px-4 py-3 flex items-start gap-3"
+          className={`bg-white border shadow-lg rounded-xl px-4 py-3 flex items-start gap-3 ${
+            alert.recovered ? 'border-green-200' : 'border-red-200'
+          }`}
         >
           <div className="flex-1 min-w-0">
-            <div className="text-sm font-semibold text-red-700">
-              {TYPE_LABELS[alert.alert_type] ?? alert.alert_type}
+            <div className={`text-sm font-semibold ${alert.recovered ? 'text-green-700' : 'text-red-700'}`}>
+              {alert.recovered ? '✅ Recovered' : (TYPE_LABELS[alert.alert_type] ?? alert.alert_type)}
             </div>
             <div className="text-sm text-gray-700 truncate">{alert.evse_name}</div>
             <div className="text-xs text-gray-600 mt-0.5 line-clamp-3">{alert.message}</div>

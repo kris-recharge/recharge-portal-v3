@@ -1,22 +1,28 @@
 """Alert background service.
 
 Runs in a daemon thread started by the FastAPI lifespan.
-Polls Supabase every 60 seconds and checks four alert conditions:
+Polls Supabase every 60 seconds and checks these alert conditions:
 
-  1. Charger Offline – Idle:        no message from any asset for >= 20 min
-  2. Charger Offline – Mid-Session: no message during open transaction for >= 5 min
-  3. Fault / Error Code:            StatusNotification with errorCode != 'NoError'
-  4. Suspicious VID:                same ID tag, energy < 1 kWh, new session within 5 min
-  5. PM Due in 14 Days (pm_due_14d): next PM due date is 13–15 days out (fires once)
-  6. PM Overdue (pm_overdue):        PM is due today or overdue; fires on due date then
+  1. Charger Offline – Idle:        no message (OCPP or MeterValues) for > 35 min
+  2. Charger Offline – Mid-Session: no message for > 8 min during an active transaction
+  3. Fault:                         a connector Faulted/Unavailable for > 10 min
+  4. Data Feed Down (feed_down):    no LynkWell webhook for > 10 min, or 3+ chargers at
+                                    2+ sites went silent together. Holds back 1 and 2.
+  5. Suspicious VID:                same ID tag, energy < 1 kWh, new session within 5 min
+  6. Double charge:                 card settled for a session an app credential tried
+  7. PM Due in 14 Days (pm_due_14d): next PM due date is 13–15 days out (fires once)
+  8. PM Overdue (pm_overdue):        PM is due today or overdue; fires on due date then
                                      weekly until a new PM record is logged.
 
-Deduplication:
-  - Offline alerts are silenced per asset until a new message arrives (BootNotification
-    with new connection_id = confirmed reconnect).
-  - Fault alerts deduplicate by (asset_id, errorCode) within a 30-second window.
+1–4 read public.charger_health (refreshed every minute by the pg_cron job
+refresh_website_status), the same source as the website status, and their
+thresholds live in app/alert_rules.py. They alert once per outage: the outage is
+a row in public.alert_state, opened with one alert, reminded once after 4 h, and
+resolved with a "recovered" notice. If charger_health itself stops refreshing,
+1 and 2 are paused and a single feed_down notice says so.
+
+Deduplication for the rest:
   - Suspicious VID: fires once per (id_tag, transaction_id) pair.
-  - Mid-session offline: fires once per (asset_id, transaction_id) pair.
   - PM due / overdue: deduplicates via fired_alerts table (20-day window for 14d notice;
     7-day window for overdue weekly reminders).
 
@@ -30,11 +36,16 @@ import logging
 import smtplib
 import threading
 import time
-from datetime import date, datetime, timedelta, timezone
+from dataclasses import dataclass
+from datetime import date, datetime, timezone
 from email.mime.multipart import MIMEMultipart
 from email.mime.text import MIMEText
 from zoneinfo import ZoneInfo
 
+from psycopg.types.json import Jsonb
+
+from . import alert_rules as rules
+from .alert_rules import SilentCharger, fmt_duration, minutes_between
 from .config import (
     ALERT_EMAIL_FROM,
     ALERT_EMAIL_TO,
@@ -45,7 +56,7 @@ from .config import (
 )
 from .connector_counts import accumulate as accumulate_connector_counts
 from .connector_counts import ensure_tables as ensure_connector_count_tables
-from .constants import display_name, get_all_station_ids
+from .constants import display_name
 from .db import get_conn_sync
 from .deadline_alerts import check_deadline_alerts
 from .push import build_payload, push_available, send_to_subscriptions
@@ -68,22 +79,18 @@ logger = logging.getLogger("rca.alerts")
 _AK = ZoneInfo("America/Anchorage")
 
 # ── Thresholds ────────────────────────────────────────────────────────────────
-IDLE_OFFLINE_MIN        = 20
-MID_SESSION_OFFLINE_MIN = 5
-FAULT_DEDUP_SEC         = 30
+# Charger-health thresholds (offline, fault, feed down) are in app/alert_rules.py.
 SUSPICIOUS_VID_MIN      = 5
 SUSPICIOUS_VID_KWH      = 1.0
 POLL_INTERVAL_SEC       = 60
 
+# fired_alerts.asset_id / SSE scope for network-wide alerts (feed down). It is
+# not a station id, so only users with unrestricted EVSE access ever match it.
+NETWORK_ASSET = "network"
+
 # ── In-memory dedup state ─────────────────────────────────────────────────────
-# offline_state[station_id] = {"alerted": bool, "connection_id": str | None}
-_offline_state: dict[str, dict] = {}
-# fault_seen[(station_id, error_code)] = last_alert_utc
-_fault_seen: dict[tuple[str, str], datetime] = {}
 # vid_seen[(id_tag, transaction_id)] — suspicious VID dedup
 _vid_seen: set[tuple[str, str]] = set()
-# mid_session_seen[(asset_id, transaction_id)] — mid-session offline dedup
-_mid_session_seen: set[tuple[str, str]] = set()
 
 
 # ── SSE broadcast (lazy import to avoid circular import at module load) ────────
@@ -95,6 +102,7 @@ def _broadcast(
     message: str,
     timestamp_ak: str,
     subscriber_ids: set[str],
+    recovered: bool = False,
 ) -> None:
     """Push alert to the SSE clients entitled to see it (browser banner).
 
@@ -112,6 +120,7 @@ def _broadcast(
                 "evse_name":    evse_name,
                 "message":      message,
                 "timestamp_ak": timestamp_ak,
+                "recovered":    recovered,
             },
             subscriber_ids=subscriber_ids,
         )
@@ -201,9 +210,13 @@ def _fire_alert(
     subject: str,
     body_html: str,
     timestamp_ak: str,
+    *,
+    scope_asset_id: str | None = "",
+    recovered: bool = False,
 ) -> None:
     """
-    1. Find all users subscribed to alert_type who have asset_id in their allowed EVSEs.
+    1. Find all users subscribed to alert_type who have the scope asset in their
+       allowed EVSEs.
     2. Deliver on each channel that user enabled: email, Web Push, or both.
     3. Insert one row into fired_alerts (logged once per firing).
     4. Push an SSE broadcast, scoped to the entitled subscribers only.
@@ -212,7 +225,14 @@ def _fire_alert(
     all, and therefore who sees the alert in History and in the banner.
     email_enabled / push_enabled then choose the delivery channels, so a user
     can move to push-only without losing the alert from the rest of the UI.
+
+    scope_asset_id is the station id checked against allowed_evse_ids. It
+    defaults to asset_id. PM alerts log the charger's uuid as asset_id (their
+    dedupe keys on it) but scope by its station id; None (a unit with no
+    station id, or a network-wide alert) reaches only unrestricted users.
     """
+    if scope_asset_id == "":
+        scope_asset_id = asset_id
     # ── Find subscribed recipients ────────────────────────────────────────────
     email_targets:  list[str] = []
     push_user_ids:  list[str] = []
@@ -241,7 +261,7 @@ def _fire_alert(
                       OR %s = ANY(pu.allowed_evse_ids)
                   )
                 """,
-                (alert_type, asset_id),
+                (alert_type, scope_asset_id),
             )
             for user_id, email, email_on, push_on in cur.fetchall():
                 subscriber_ids.add(user_id)
@@ -275,7 +295,8 @@ def _fire_alert(
         logger.error("Failed to log fired_alert: %s", exc)
 
     # ── SSE browser banner (scoped to entitled subscribers) ───────────────────
-    _broadcast(alert_type, asset_id, evse_name, message, timestamp_ak, subscriber_ids)
+    _broadcast(alert_type, scope_asset_id, evse_name, message, timestamp_ak,
+               subscriber_ids, recovered=recovered)
 
 
 # ── Cleanup old fired_alerts ──────────────────────────────────────────────────
@@ -299,12 +320,14 @@ def _fmt_ak(dt: datetime) -> str:
     return dt.astimezone(_AK).strftime("%Y-%m-%d %H:%M:%S AKST")
 
 
-def _alert_body(title: str, rows: list[tuple[str, str]]) -> str:
+def _alert_body(title: str, rows: list[tuple[str, str]], recovered: bool = False) -> str:
     """Minimal HTML email body."""
     table_rows = "".join(f"<tr><td><b>{k}</b></td><td>{v}</td></tr>" for k, v in rows)
+    heading = ('<h2 style="color:#1e8449;">✅ ReCharge Alaska — Recovered</h2>' if recovered
+               else '<h2 style="color:#c0392b;">⚠ ReCharge Alaska Alert</h2>')
     return f"""
     <html><body>
-    <h2 style="color:#c0392b;">⚠ ReCharge Alaska Alert</h2>
+    {heading}
     <h3>{title}</h3>
     <table border="1" cellpadding="6" cellspacing="0" style="border-collapse:collapse;font-family:sans-serif;">
       {table_rows}
@@ -316,275 +339,508 @@ def _alert_body(title: str, rows: list[tuple[str, str]]) -> str:
     """
 
 
-# ── Alert checks ──────────────────────────────────────────────────────────────
+# ── Charger health: offline, feed down, faults (one alert per outage) ─────────
 
-def _check_offline_idle(conn) -> None:
-    """Alert when no message from a configured asset for >= 20 min.
+@dataclass
+class _OpenAlert:
+    id: int
+    opened_at: datetime
+    reminder_sent: bool
+    detail: dict
 
-    Uses MAX of ocpp_events.received_at and meter_values_parsed.received_at so
-    Tritium RTM chargers (ARG) that don't send periodic heartbeats aren't
-    falsely flagged as offline while actively delivering power.
+
+@dataclass
+class _Charger:
+    charger_id: str
+    asset_id: str
+    name: str
+    site_id: str | None
+    last_seen_at: datetime | None
+
+
+def _iso(dt: datetime | None) -> str | None:
+    return dt.isoformat() if dt else None
+
+
+def _from_iso(value) -> datetime | None:
+    try:
+        return datetime.fromisoformat(value) if value else None
+    except (TypeError, ValueError):
+        return None
+
+
+def _load_open_alerts(conn) -> dict[tuple[str | None, str], _OpenAlert]:
+    """Open outages, keyed by (charger_id or None for network-wide, alert_type)."""
+    with conn.cursor() as cur:
+        cur.execute(
+            """
+            SELECT id, charger_id::text, alert_type, opened_at, reminder_sent, detail
+            FROM alert_state
+            WHERE resolved_at IS NULL
+            """
+        )
+        return {
+            (r[1], r[2]): _OpenAlert(r[0], r[3], r[4], r[5] or {})
+            for r in cur.fetchall()
+        }
+
+
+def _step(
+    conn,
+    open_row: _OpenAlert | None,
+    *,
+    charger_id: str | None,
+    state_type: str,
+    condition: bool,
+    may_open: bool,
+    detail: dict,
+    now: datetime,
+) -> str | None:
+    """Move one outage forward and claim the step in alert_state.
+
+    Returns "opened", "reminder" or "resolved" when that notification should go
+    out, or None when nothing changes. Every step is a conditional write with
+    RETURNING, so a step that was already taken (an earlier tick, or before a
+    restart) returns None and is never notified twice. The claim is written
+    before sending: a failed email is logged, never repeated every minute.
     """
-    now    = datetime.now(tz=timezone.utc)
-    cutoff = now - timedelta(minutes=IDLE_OFFLINE_MIN)
-    allowed = get_all_station_ids()
+    if open_row is None:
+        if condition and may_open and _claim_open(conn, charger_id, state_type, detail):
+            return "opened"
+        return None
+    if not condition:
+        return "resolved" if _claim_resolve(conn, open_row.id) else None
+    if (rules.reminder_due(open_row.opened_at, open_row.reminder_sent, now)
+            and _claim_reminder(conn, open_row.id)):
+        return "reminder"
+    return None
 
+
+def _claim_open(conn, charger_id: str | None, state_type: str, detail: dict) -> bool:
+    """False if this outage is already open (the partial unique index)."""
     with conn.cursor() as cur:
-        # Latest signal from OCPP events per asset. One index probe per
-        # charger; DISTINCT ON walked every event stored, every minute.
         cur.execute(
             """
-            SELECT a.asset_id, e.received_at, e.action, e.connection_id
-            FROM unnest(%s::text[]) AS a(asset_id)
-            CROSS JOIN LATERAL (
-                SELECT received_at, action, connection_id
-                FROM ocpp_events
-                WHERE asset_id = a.asset_id
-                ORDER BY received_at DESC
-                LIMIT 1
-            ) e
+            INSERT INTO alert_state (charger_id, alert_type, detail)
+            VALUES (%s::uuid, %s, %s)
+            ON CONFLICT DO NOTHING
+            RETURNING id
             """,
-            (allowed,),
+            (charger_id, state_type, Jsonb(detail)),
         )
-        ocpp_rows = {r[0]: r for r in cur.fetchall()}
+        return cur.fetchone() is not None
 
-        # Latest meter value timestamp per asset (active sessions only), via
-        # ix_meter_values_parsed_station_received.
+
+def _claim_resolve(conn, row_id: int) -> bool:
+    with conn.cursor() as cur:
+        cur.execute(
+            "UPDATE alert_state SET resolved_at = now() "
+            "WHERE id = %s AND resolved_at IS NULL RETURNING id",
+            (row_id,),
+        )
+        return cur.fetchone() is not None
+
+
+def _claim_reminder(conn, row_id: int) -> bool:
+    with conn.cursor() as cur:
+        cur.execute(
+            "UPDATE alert_state SET reminder_sent = true, last_notified_at = now() "
+            "WHERE id = %s AND resolved_at IS NULL AND NOT reminder_sent RETURNING id",
+            (row_id,),
+        )
+        return cur.fetchone() is not None
+
+
+def _load_chargers(conn) -> tuple[list[_Charger], datetime | None]:
+    """Active chargers from charger_health, and when it was last refreshed.
+
+    charger_health only holds active, non-retired chargers with a station id,
+    so assets missing from `chargers` (the two phantom LynkWell assets) are
+    never evaluated.
+    """
+    with conn.cursor() as cur:
         cur.execute(
             """
-            SELECT a.asset_id, m.last_mv
-            FROM unnest(%s::text[]) AS a(asset_id)
-            CROSS JOIN LATERAL (
-                SELECT received_at AS last_mv
-                FROM meter_values_parsed
-                WHERE station_id = a.asset_id
-                  AND received_at IS NOT NULL
-                ORDER BY received_at DESC
-                LIMIT 1
-            ) m
-            """,
-            (allowed,),
+            SELECT h.charger_id::text, h.asset_id, c.site_id::text,
+                   h.last_seen_at, h.refreshed_at
+            FROM charger_health h
+            JOIN chargers c ON c.id = h.charger_id
+            WHERE h.asset_id IS NOT NULL
+            """
         )
-        mv_rows = {r[0]: r[1] for r in cur.fetchall()}
+        rows = cur.fetchall()
+    chargers = [_Charger(r[0], r[1], display_name(r[1]), r[2], r[3]) for r in rows]
+    refreshed_at = max((r[4] for r in rows if r[4] is not None), default=None)
+    return chargers, refreshed_at
 
-    for sid in allowed:
-        ocpp_row = ocpp_rows.get(sid)
-        if not ocpp_row:
-            continue  # charger has never sent anything — skip
 
-        last_ocpp, last_action, conn_id = ocpp_row[1], ocpp_row[2], ocpp_row[3]
-        if last_ocpp.tzinfo is None:
-            last_ocpp = last_ocpp.replace(tzinfo=timezone.utc)
+def _newest_webhook_at(conn) -> datetime | None:
+    with conn.cursor() as cur:
+        cur.execute("SELECT MAX(received_at) FROM lynkwell_webhook_raw")
+        return (cur.fetchone() or [None])[0]
 
-        last_mv = mv_rows.get(sid)
-        if last_mv and last_mv.tzinfo is None:
-            last_mv = last_mv.replace(tzinfo=timezone.utc)
 
-        # Use the most recent signal from either source
-        last_seen = max(t for t in (last_ocpp, last_mv) if t is not None)
+def _active_transactions(conn, asset_ids: list[str]) -> dict[str, int]:
+    """asset_id → transaction_id for transactions still in progress.
 
-        state = _offline_state.setdefault(sid, {"alerted": False, "connection_id": conn_id})
+    StartTransaction cannot be used for this: LynkWell forwards the CALL, and the
+    transactionId only comes back in the CALL_RESULT, which it does not forward
+    (0 of 361 StartTransaction rows, Nov 23 – Dec 9, carry one). The old check
+    matched Start to Stop on that missing id, so every charger's latest session
+    looked open forever and any 5-minute quiet spell after it alerted.
 
-        # Reconnect detected: BootNotification with a new connection_id
-        if last_action == "BootNotification" and conn_id != state["connection_id"]:
-            state["alerted"] = False
-            state["connection_id"] = conn_id
-
-        if last_seen < cutoff and not state["alerted"]:
-            mins_offline = (now - last_seen).total_seconds() / 60.0
-            state["alerted"] = True
-            name = display_name(sid)
-            ts   = _fmt_ak(last_seen)
-            msg  = f"No messages for {mins_offline:.0f} min (last seen {ts})"
-            _fire_alert(
-                conn,
-                alert_type = "offline_idle",
-                asset_id   = sid,
-                evse_name  = name,
-                message    = msg,
-                subject    = f"⚠ Charger Offline (Idle): {name}",
-                body_html  = _alert_body(
-                    f"Charger Offline – No messages for {mins_offline:.0f} minutes",
-                    [
-                        ("Charger",         name),
-                        ("Asset ID",        sid),
-                        ("Last Seen",       ts),
-                        ("Minutes Offline", f"{mins_offline:.0f}"),
-                        ("Last Action",     last_action or "—"),
-                    ],
-                ),
-                timestamp_ak = ts,
+    MeterValues and StopTransaction both carry the id. A transaction is active
+    when it sent MeterValues in the last 12 h, has no StopTransaction, and its
+    connector has not reported Available/Finishing since its last MeterValues
+    (which covers a StopTransaction that never arrived).
+    """
+    if not asset_ids:
+        return {}
+    with conn.cursor() as cur:
+        cur.execute(
+            """
+            WITH tx AS MATERIALIZED (
+                SELECT mv.station_id, mv.connector_id, mv.transaction_id,
+                       MAX(mv.received_at) AS last_mv
+                FROM meter_values_parsed mv
+                WHERE mv.received_at > NOW() - make_interval(hours => %s)
+                  AND mv.transaction_id IS NOT NULL
+                  AND mv.station_id = ANY(%s)
+                GROUP BY 1, 2, 3
             )
-
-
-def _check_offline_mid_session(conn) -> None:
-    """Alert when MeterValues stop during an open transaction for >= 5 min."""
-    now    = datetime.now(tz=timezone.utc)
-    cutoff = now - timedelta(minutes=MID_SESSION_OFFLINE_MIN)
-
-    with conn.cursor() as cur:
-        # Open transactions: StartTransaction without a matching StopTransaction
-        cur.execute(
-            """
-            SELECT DISTINCT ON (st.asset_id, st.transaction_id)
-                st.asset_id,
-                st.transaction_id,
-                st.received_at AS start_time
-            FROM ocpp_events st
-            WHERE st.action = 'StartTransaction'
+            SELECT tx.station_id, tx.transaction_id
+            FROM tx
+            WHERE NOT EXISTS (
+                SELECT 1 FROM ocpp_events sp
+                WHERE sp.action         = 'StopTransaction'
+                  AND sp.asset_id       = tx.station_id
+                  AND sp.transaction_id = tx.transaction_id
+            )
               AND NOT EXISTS (
-                  SELECT 1 FROM ocpp_events sp
-                  WHERE sp.action = 'StopTransaction'
-                    AND sp.asset_id = st.asset_id
-                    AND (sp.action_payload->>'transactionId')::text =
-                        (st.action_payload->>'transactionId')::text
-              )
-            ORDER BY st.asset_id, st.transaction_id, st.received_at DESC
-            """
+                SELECT 1 FROM (
+                    SELECT sn.action_payload->>'status' AS status
+                    FROM ocpp_events sn
+                    WHERE sn.action      = 'StatusNotification'
+                      AND sn.asset_id    = tx.station_id
+                      AND sn.received_at > tx.last_mv
+                      AND COALESCE(sn.connector_id,
+                                   (sn.action_payload->>'connectorId')::int) = tx.connector_id
+                    ORDER BY sn.received_at DESC
+                    LIMIT 1
+                ) latest
+                WHERE latest.status IN ('Available', 'Finishing')
+            )
+            ORDER BY tx.last_mv
+            """,
+            (rules.ACTIVE_TX_LOOKBACK_H, asset_ids),
         )
-        open_txns = cur.fetchall()
-
-    for sid, tx_id, tx_start in open_txns:
-        dedup_key = (sid, str(tx_id))
-        if dedup_key in _mid_session_seen:
-            continue  # already alerted for this transaction
-
-        with conn.cursor() as cur:
-            # Last OCPP message during this transaction
-            cur.execute(
-                """
-                SELECT MAX(received_at) FROM ocpp_events
-                WHERE asset_id = %s AND received_at >= %s
-                """,
-                (sid, tx_start),
-            )
-            last_ocpp = (cur.fetchone() or [None])[0]
-
-            # Last meter value during this transaction
-            cur.execute(
-                """
-                SELECT MAX(received_at) FROM meter_values_parsed
-                WHERE station_id = %s AND received_at >= %s
-                """,
-                (sid, tx_start),
-            )
-            last_mv = (cur.fetchone() or [None])[0]
-
-        candidates = [t for t in (last_ocpp, last_mv) if t is not None]
-        if not candidates:
-            continue
-        last_msg = max(
-            c if c.tzinfo else c.replace(tzinfo=timezone.utc) for c in candidates
-        )
-
-        if last_msg < cutoff:
-            mins = (now - last_msg).total_seconds() / 60.0
-            _mid_session_seen.add(dedup_key)
-            name = display_name(sid)
-            ts   = _fmt_ak(last_msg)
-            msg  = f"No messages for {mins:.0f} min during active transaction"
-            _fire_alert(
-                conn,
-                alert_type = "offline_mid_session",
-                asset_id   = sid,
-                evse_name  = name,
-                message    = msg,
-                subject    = f"⚠ Charger Offline Mid-Session: {name}",
-                body_html  = _alert_body(
-                    "Charger Offline – No messages during active transaction",
-                    [
-                        ("Charger",        name),
-                        ("Asset ID",       sid),
-                        ("Transaction ID", str(tx_id)),
-                        ("Last Message",   ts),
-                        ("Silent for",     f"{mins:.0f} minutes"),
-                    ],
-                ),
-                timestamp_ak = ts,
-            )
+        return {sid: tx_id for sid, tx_id in cur.fetchall()}
 
 
-def _check_faults(conn) -> None:
-    """Alert on StatusNotification with errorCode != 'NoError', dedup within 30s."""
-    now      = datetime.now(tz=timezone.utc)
-    lookback = now - timedelta(minutes=5)  # only check recent events each poll
-
+def _load_faulted_connectors(conn, asset_ids: list[str]) -> dict[str, list[dict]]:
+    """asset_id → connectors whose latest StatusNotification is Faulted/Unavailable."""
+    if not asset_ids:
+        return {}
     with conn.cursor() as cur:
         cur.execute(
             r"""
-            SELECT
-                e.asset_id,
-                e.received_at,
-                e.connector_id,
-                e.action_payload->>'status'           AS status,
-                e.action_payload->>'errorCode'        AS error_code,
-                e.action_payload->>'vendorErrorCode'  AS vendor_error_code,
-                -- Vendor error description, scoped to the station's manufacturer
-                -- (same lookup the Status History tab uses in routers/status.py).
-                CASE
-                    WHEN (e.action_payload->>'vendorErrorCode') !~ '^\d+$' THEN NULL
-                    WHEN ut.manufacturer = 'Tritium'
-                        THEN (SELECT t.description FROM tritium_error_codes t
-                              WHERE t.code = (e.action_payload->>'vendorErrorCode')::integer
-                              LIMIT 1)
-                    WHEN ut.manufacturer = 'Alpitronic'
-                        THEN (SELECT a.description FROM alpitronic_error_codes a
-                              WHERE a.error_code = (e.action_payload->>'vendorErrorCode')::integer
-                              LIMIT 1)
-                    ELSE NULL
-                END                                    AS vendor_error_description
-            FROM ocpp_events e
-            LEFT JOIN chargers c    ON c.external_id = e.asset_id
+            WITH latest AS (
+                SELECT DISTINCT ON (e.asset_id,
+                                    COALESCE(e.connector_id, (e.action_payload->>'connectorId')::int))
+                    e.asset_id,
+                    COALESCE(e.connector_id, (e.action_payload->>'connectorId')::int) AS connector,
+                    e.action_payload->>'status'          AS status,
+                    e.action_payload->>'errorCode'       AS error_code,
+                    e.action_payload->>'vendorErrorCode' AS vendor_code,
+                    e.received_at
+                FROM ocpp_events e
+                WHERE e.action = 'StatusNotification'
+                  AND e.received_at > NOW() - INTERVAL '90 days'
+                  AND e.asset_id = ANY(%s)
+                ORDER BY e.asset_id,
+                         COALESCE(e.connector_id, (e.action_payload->>'connectorId')::int),
+                         e.received_at DESC
+            )
+            SELECT l.asset_id, l.connector, l.status, l.error_code, l.vendor_code, l.received_at,
+                   -- Vendor error description, scoped to the station's manufacturer
+                   -- (same lookup the Status History tab uses in routers/status.py).
+                   CASE
+                       WHEN l.vendor_code !~ '^\d+$' THEN NULL
+                       WHEN ut.manufacturer = 'Tritium'
+                           THEN (SELECT t.description FROM tritium_error_codes t
+                                 WHERE t.code = l.vendor_code::integer LIMIT 1)
+                       WHEN ut.manufacturer = 'Alpitronic'
+                           THEN (SELECT a.description FROM alpitronic_error_codes a
+                                 WHERE a.error_code = l.vendor_code::integer LIMIT 1)
+                       ELSE NULL
+                   END AS vendor_desc
+            FROM latest l
+            LEFT JOIN chargers c    ON c.external_id = l.asset_id
             LEFT JOIN unit_types ut ON ut.id = c.unit_type_id
-            WHERE e.action = 'StatusNotification'
-              AND e.action_payload->>'errorCode' != 'NoError'
-              AND e.received_at >= %s
-            ORDER BY e.received_at ASC
+            WHERE l.status IN ('Faulted', 'Unavailable')
+            ORDER BY l.asset_id, l.connector
             """,
-            (lookback,),
+            (asset_ids,),
         )
-        rows = cur.fetchall()
+        out: dict[str, list[dict]] = {}
+        for sid, connector, status, error_code, vendor_code, at, vendor_desc in cur.fetchall():
+            out.setdefault(sid, []).append({
+                "connector": connector, "status": status, "error_code": error_code,
+                "vendor_code": vendor_code, "vendor_desc": vendor_desc, "at": at,
+            })
+        return out
 
-    for row in rows:
-        sid, recv_at, conn_id, status, error_code, vendor_code, vendor_desc = row
-        if recv_at.tzinfo is None:
-            recv_at = recv_at.replace(tzinfo=timezone.utc)
 
-        key = (sid, error_code or "")
-        last = _fault_seen.get(key)
-        if last and (recv_at - last).total_seconds() < FAULT_DEDUP_SEC:
-            continue
+def _fault_line(f: dict) -> str:
+    parts = [f"Connector {f['connector']}: {f['status']}"]
+    code = f["error_code"] if f["error_code"] and f["error_code"] != "NoError" else ""
+    if f["vendor_code"]:
+        code = f"{code} / {f['vendor_code']}" if code else f["vendor_code"]
+    if code:
+        parts.append(code)
+    if f["vendor_desc"]:
+        parts.append(f["vendor_desc"][:200])
+    return " — ".join(parts)
 
-        _fault_seen[key] = recv_at
-        name   = display_name(sid)
-        ts     = _fmt_ak(recv_at)
-        detail = f"{error_code}" + (f" / {vendor_code}" if vendor_code else "")
-        if vendor_desc:
-            detail += f" — {vendor_desc[:200]}"
-        msg    = f"{status or 'Fault'} — {detail}"
-        _fire_alert(
-            conn,
-            alert_type = "fault",
-            asset_id   = sid,
-            evse_name  = name,
-            message    = msg,
-            subject    = f"⚠ Charger Fault: {name} — {error_code}",
-            body_html  = _alert_body(
-                "Charger Fault / Error Code Detected",
-                [
-                    ("Charger",      name),
-                    ("Asset ID",     sid),
-                    ("Connector",    str(conn_id) if conn_id else "—"),
-                    ("Status",       status or "—"),
-                    ("Error Code",   error_code or "—"),
-                    ("Vendor Code",  vendor_code or "—"),
-                    ("Vendor Error", vendor_desc or "—"),
-                    ("Time",         ts),
-                ],
-            ),
-            timestamp_ak = ts,
+
+def _send(
+    conn, *, alert_type: str, asset_id: str, name: str, subject: str, message: str,
+    title: str, rows: list[tuple[str, str]], ts: str, recovered: bool = False,
+) -> None:
+    _fire_alert(
+        conn,
+        alert_type   = alert_type,
+        asset_id     = asset_id,
+        evse_name    = name,
+        message      = message,
+        subject      = subject,
+        body_html    = _alert_body(title, rows, recovered=recovered),
+        timestamp_ak = ts,
+        recovered    = recovered,
+    )
+
+
+def _notify_offline(
+    conn, alert_type: str, step: str, c: _Charger, row: _OpenAlert | None,
+    silent_min: float, tx_id: int | None,
+) -> None:
+    mid  = alert_type == "offline_mid_session"
+    kind = "Offline Mid-Session" if mid else "Offline"
+    ts   = _fmt_ak(c.last_seen_at)
+    rows = [("Charger", c.name), ("Asset ID", c.asset_id), ("Last Seen", ts)]
+    if mid and step == "opened":
+        rows.append(("Transaction ID", str(tx_id)))
+
+    if step == "opened":
+        during  = " during an active session" if mid else ""
+        message = f"No messages for {fmt_duration(silent_min)}{during} (last seen {ts})"
+        subject = f"⚠ Charger {kind}: {c.name}"
+        title   = f"Charger {kind} – no messages for {fmt_duration(silent_min)}"
+        rows.append(("Silent for", fmt_duration(silent_min)))
+        recovered = False
+    elif step == "reminder":
+        message = f"Still no messages after {fmt_duration(silent_min)} (last seen {ts})"
+        subject = f"⚠ Still {kind}: {c.name}"
+        title   = f"Charger still {kind.lower()} after {fmt_duration(silent_min)}"
+        rows.append(("Silent for", fmt_duration(silent_min)))
+        recovered = False
+    else:
+        since   = _from_iso(row.detail.get("last_seen_at")) if row else None
+        outage  = minutes_between(since, c.last_seen_at) if since else (
+            minutes_between(row.opened_at, datetime.now(tz=timezone.utc)) if row else 0)
+        message = f"Back online — no messages for {fmt_duration(outage)}"
+        subject = f"✅ Charger Back Online: {c.name}"
+        title   = f"Charger back online after {fmt_duration(outage)}"
+        rows.append(("Outage", fmt_duration(outage)))
+        recovered = True
+
+    _send(conn, alert_type=alert_type, asset_id=c.asset_id, name=c.name, subject=subject,
+          message=message, title=title, rows=rows, ts=ts, recovered=recovered)
+
+
+def _notify_fault(
+    conn, step: str, c: _Charger, row: _OpenAlert | None, faults: list[dict], now: datetime,
+) -> None:
+    ts = _fmt_ak(now)
+    if step in ("opened", "reminder"):
+        since = min(f["at"] for f in faults)
+        lines = [_fault_line(f) for f in faults]
+        dur   = fmt_duration(minutes_between(since, now))
+        message = ("; ".join(lines) + f" (for {dur})") if step == "opened" else (
+            "Still faulted after " + dur + ": " + "; ".join(lines))
+        subject = (f"⚠ Charger Fault: {c.name}" if step == "opened"
+                   else f"⚠ Still Faulted: {c.name}")
+        title   = (f"Charger fault for {dur}" if step == "opened"
+                   else f"Charger still faulted after {dur}")
+        rows = [("Charger", c.name), ("Asset ID", c.asset_id),
+                ("Since", _fmt_ak(since))] + [("Fault", line) for line in lines]
+        recovered = False
+    else:
+        since   = _from_iso(row.detail.get("since")) if row else None
+        dur     = fmt_duration(minutes_between(since or (row.opened_at if row else now), now))
+        message = f"Fault cleared after {dur}"
+        subject = f"✅ Charger Fault Cleared: {c.name}"
+        title   = f"Charger fault cleared after {dur}"
+        rows    = [("Charger", c.name), ("Asset ID", c.asset_id), ("Fault lasted", dur)]
+        recovered = True
+
+    _send(conn, alert_type="fault", asset_id=c.asset_id, name=c.name, subject=subject,
+          message=message, title=title, rows=rows, ts=ts, recovered=recovered)
+
+
+def _notify_network(
+    conn, state_type: str, step: str, row: _OpenAlert | None, problem: str | None,
+    since: datetime | None, now: datetime,
+) -> None:
+    """feed_down and refresh_stalled. Both are delivered as the feed_down type."""
+    ts  = _fmt_ak(now)
+    dur = fmt_duration(minutes_between(since, now)) if since else None
+    if state_type == "feed_down":
+        name = "LynkWell data feed"
+        if step == "opened":
+            subject = "⚠ Data Feed Down"
+            message = f"Data feed down: {problem}. Check the app before acting."
+        elif step == "reminder":
+            subject = "⚠ Data Feed Still Down"
+            message = f"Data feed still down: {problem}. Check the app before acting."
+        else:
+            began   = _from_iso(row.detail.get("since")) if row else None
+            lasted  = fmt_duration(minutes_between(began or row.opened_at, now)) if row else "?"
+            subject = "✅ Data Feed Restored"
+            message = f"Data feed restored after {lasted}. Charger offline alerts resumed."
+        note = ("Per-charger offline alerts are held back while the feed is down, "
+                "so one feed problem does not page every charger.")
+    else:
+        name = "Charger status refresh"
+        if step in ("opened", "reminder"):
+            subject = ("⚠ Charger Status Refresh Stalled" if step == "opened"
+                       else "⚠ Charger Status Refresh Still Stalled")
+            message = (f"charger_health has not refreshed for {dur or 'an unknown time'} "
+                       "(pg_cron job refresh_website_status). Offline alerts are paused "
+                       "and the website status is frozen until it runs again.")
+        else:
+            subject = "✅ Charger Status Refresh Running Again"
+            message = "charger_health is refreshing again. Offline alerts resumed."
+        note = "Check Supabase → Cron → refresh_website_status for failed runs."
+
+    recovered = step == "resolved"
+    _send(conn, alert_type="feed_down", asset_id=NETWORK_ASSET, name=name, subject=subject,
+          message=message, title=subject.lstrip("⚠✅ "), rows=[("Status", message), ("Note", note)],
+          ts=ts, recovered=recovered)
+
+
+def _check_charger_health(conn, now: datetime | None = None) -> None:
+    """Offline (idle and mid-session), data feed down, faults.
+
+    Order matters: the refresh check decides whether charger_health can be
+    trusted, and the feed check decides whether new per-charger offline alerts
+    may open. `now` is for tests.
+    """
+    now = now or datetime.now(tz=timezone.utc)
+    chargers, refreshed_at = _load_chargers(conn)
+    newest_webhook = _newest_webhook_at(conn)
+    open_alerts = _load_open_alerts(conn)
+
+    # ── 1. Is charger_health itself current? ──────────────────────────────────
+    stalled = rules.is_refresh_stalled(refreshed_at, now)
+    row = open_alerts.get((None, "refresh_stalled"))
+    step = _step(conn, row, charger_id=None, state_type="refresh_stalled",
+                 condition=stalled, may_open=True,
+                 detail={"since": _iso(refreshed_at)}, now=now)
+    if step:
+        _notify_network(conn, "refresh_stalled", step, row, None, refreshed_at, now)
+
+    # ── 2. Data feed ──────────────────────────────────────────────────────────
+    silence = {
+        c.charger_id: minutes_between(c.last_seen_at, now)
+        for c in chargers if c.last_seen_at is not None
+    }
+    silent = [] if stalled else [
+        SilentCharger(c.name, c.site_id, c.last_seen_at)
+        for c in chargers
+        if c.charger_id in silence and rules.is_offline_idle(silence[c.charger_id])
+    ]
+    problem = rules.feed_down_reason(newest_webhook, silent, now)
+    feed_down = problem is not None
+    since = None
+    if feed_down:
+        webhook_gap = (newest_webhook is None
+                       or minutes_between(newest_webhook, now) > rules.FEED_DOWN_MIN)
+        since = newest_webhook if webhook_gap else min(
+            c.last_seen_at for c in rules.find_burst(silent))
+    row = open_alerts.get((None, "feed_down"))
+    step = _step(conn, row, charger_id=None, state_type="feed_down",
+                 condition=feed_down, may_open=True,
+                 detail={"reason": problem, "since": _iso(since)}, now=now)
+    if step:
+        _notify_network(conn, "feed_down", step, row, problem, since, now)
+
+    # ── 3. Faults (StatusNotification, independent of charger_health age) ────
+    faulted = _load_faulted_connectors(conn, [c.asset_id for c in chargers])
+    for c in chargers:
+        faults = faulted.get(c.asset_id, [])
+        row = open_alerts.get((c.charger_id, "fault"))
+        if row is None:
+            persistent = [f for f in faults if rules.is_persistent_fault(f["status"], f["at"], now)]
+            condition, shown = bool(persistent), persistent
+        else:
+            condition, shown = bool(faults), faults
+        step = _step(conn, row, charger_id=c.charger_id, state_type="fault",
+                     condition=condition, may_open=True,
+                     detail={"since": _iso(min((f["at"] for f in shown), default=None)),
+                             "connectors": [_fault_line(f) for f in shown]},
+                     now=now)
+        if step:
+            _notify_fault(conn, step, c, row, shown, now)
+
+    if stalled:
+        return   # last_seen_at is frozen: neither open nor resolve offline alerts on it
+
+    # ── 4. Offline, per charger ───────────────────────────────────────────────
+    active_tx = _active_transactions(conn, [c.asset_id for c in chargers])
+    for c in chargers:
+        if c.charger_id not in silence:
+            continue   # never heard from (new install) — nothing to compare against
+        silent_min = silence[c.charger_id]
+        tx_id = active_tx.get(c.asset_id)
+        idle_key = (c.charger_id, "offline_idle")
+        mid_key  = (c.charger_id, "offline_mid_session")
+
+        # Mid-session opens only during an active transaction, but once open it
+        # stays open until the charger is heard from again, whatever the session.
+        mid_row = open_alerts.get(mid_key)
+        step = _step(
+            conn, mid_row, charger_id=c.charger_id, state_type="offline_mid_session",
+            condition=rules.is_offline_mid_session(silent_min, mid_row is not None or tx_id is not None),
+            may_open=not feed_down and idle_key not in open_alerts,
+            detail={"last_seen_at": _iso(c.last_seen_at), "transaction_id": tx_id},
+            now=now,
         )
+        if step:
+            _notify_offline(conn, "offline_mid_session", step, c, mid_row, silent_min, tx_id)
+        mid_open = step == "opened" or (mid_row is not None and step != "resolved")
 
+        # One outage, one alert: no idle alert on top of an open mid-session one.
+        idle_row = open_alerts.get(idle_key)
+        step = _step(
+            conn, idle_row, charger_id=c.charger_id, state_type="offline_idle",
+            condition=rules.is_offline_idle(silent_min),
+            may_open=not feed_down and not mid_open,
+            detail={"last_seen_at": _iso(c.last_seen_at)},
+            now=now,
+        )
+        if step:
+            _notify_offline(conn, "offline_idle", step, c, idle_row, silent_min, None)
+
+    # ── 5. Outages of chargers no longer active: close without notifying ─────
+    current = {c.charger_id for c in chargers}
+    for (charger_id, state_type), row in open_alerts.items():
+        if charger_id is not None and charger_id not in current:
+            _step(conn, row, charger_id=charger_id, state_type=state_type,
+                  condition=False, may_open=False, detail={}, now=now)
+
+
+# ── Other alert checks ───────────────────────────────────────────────────────
 
 def _check_suspicious_vid(conn) -> None:
     """Alert on same VID: energy < 1 kWh + new session within 5 min of end."""
@@ -838,51 +1094,37 @@ def _fire_pm_alert(
     conn,
     alert_type: str,
     charger_id: str,
+    external_id: str | None,
     evse_name: str,
     message: str,
     subject: str,
     body_html: str,
     timestamp_ak: str,
 ) -> None:
-    """PM variant of _fire_alert — skips EVSE access filter.
+    """PM variant of _fire_alert: logs the charger's uuid, scopes by its station id.
 
-    Fleet units like the Terra184 have no external_id, so the standard
-    allowed_evse_ids check would exclude them.  PM subscriptions are sent
-    to every active user who has opted in to the PM alert type.
+    fired_alerts.asset_id stays the charger uuid because the PM dedupe in
+    _check_pm_due keys on it. Who receives it is decided by the station id,
+    like every other alert; a unit with no station id (e.g. the Terra184 fleet
+    unit) reaches only users with unrestricted EVSE access.
+
+    v3.8 BUGFIX: this used to join portal_users on pu.id = asub.user_id — the
+    auth-uid mix-up already fixed in _fire_alert — so no PM email ever reached
+    anyone, and it called _broadcast with 4 of its 6 arguments, so the first
+    PM alert of each hourly check raised before the banner and skipped the rest.
+    Delegating to _fire_alert fixes both and adds Web Push.
     """
-    recipients: list[str] = []
-    try:
-        with conn.cursor() as cur:
-            cur.execute(
-                """
-                SELECT pu.email
-                FROM alert_subscriptions asub
-                JOIN portal_users pu ON pu.id = asub.user_id
-                WHERE asub.alert_type = %s
-                  AND asub.enabled    = true
-                  AND pu.active       = true
-                """,
-                (alert_type,),
-            )
-            recipients = [row[0] for row in cur.fetchall()]
-    except Exception as exc:
-        logger.error("Failed to query PM alert subscriptions: %s", exc)
-
-    for email in recipients:
-        _send_email_to(email, subject, body_html)
-
-    try:
-        with conn.cursor() as cur:
-            cur.execute(
-                "INSERT INTO fired_alerts (alert_type, asset_id, evse_name, message) "
-                "VALUES (%s, %s, %s, %s)",
-                (alert_type, charger_id, evse_name, message),
-            )
-        conn.commit()
-    except Exception as exc:
-        logger.error("Failed to log fired PM alert: %s", exc)
-
-    _broadcast(alert_type, evse_name, message, timestamp_ak)
+    _fire_alert(
+        conn,
+        alert_type     = alert_type,
+        asset_id       = charger_id,
+        evse_name      = evse_name,
+        message        = message,
+        subject        = subject,
+        body_html      = body_html,
+        timestamp_ak   = timestamp_ak,
+        scope_asset_id = external_id,
+    )
 
 
 def _check_pm_due(conn) -> None:
@@ -930,6 +1172,7 @@ def _check_pm_due(conn) -> None:
             )
             SELECT
                 c.id::text                        AS charger_id,
+                c.external_id,
                 c.name,
                 c.serial_number,
                 ut.interval_quarterly_months,
@@ -954,7 +1197,7 @@ def _check_pm_due(conn) -> None:
         return date.fromordinal(last_d.toordinal() + months * 30)
 
     for row in rows:
-        (charger_id, name, serial,
+        (charger_id, external_id, name, serial,
          q_months, sa_months, a_months,
          last_q, last_sa, last_a) = row
         a_months = a_months or 12
@@ -994,6 +1237,7 @@ def _check_pm_due(conn) -> None:
                 conn,
                 alert_type   = "pm_due_14d",
                 charger_id   = charger_id,
+                external_id  = external_id,
                 evse_name    = unit_label,
                 message      = (f"{pm_label} PM due in {days_until} days "
                                 f"({next_due.isoformat()})"),
@@ -1045,6 +1289,7 @@ def _check_pm_due(conn) -> None:
                 conn,
                 alert_type   = "pm_overdue",
                 charger_id   = charger_id,
+                external_id  = external_id,
                 evse_name    = unit_label,
                 message      = msg,
                 subject      = subject,
@@ -1083,9 +1328,12 @@ def _run_poll_loop() -> None:
         try:
             conn = get_conn_sync()
             try:
-                _check_offline_idle(conn)
-                _check_offline_mid_session(conn)
-                _check_faults(conn)
+                # Own try: a failure here (e.g. alert_state missing because the
+                # migration was not applied) must not stop the checks below.
+                try:
+                    _check_charger_health(conn)
+                except Exception as exc:
+                    logger.error("Charger health alerts failed: %s", exc, exc_info=True)
                 _check_suspicious_vid(conn)
                 _check_double_charge(conn)
 

@@ -25,7 +25,7 @@ import {
   pushSupported,
 } from '../lib/push'
 import {
-  Bell, BellOff, Clock, AlertTriangle, Wifi, Search, CalendarClock,
+  Bell, BellOff, Clock, AlertTriangle, Wifi, WifiOff, Search, CalendarClock,
   Smartphone, Mail, Send, Monitor,
 } from 'lucide-react'
 
@@ -45,23 +45,36 @@ const ALERT_DEFS: AlertMeta[] = [
   {
     type: 'offline_idle',
     label: 'Charger Offline – Idle',
-    description: 'No messages received from charger for 20+ minutes while idle.',
+    description: 'No messages from the charger for 35+ minutes (two missed check-ins). '
+      + 'One alert per outage, a reminder after 4 hours, and a notice when it is back online.',
     icon: <Wifi size={18} />,
     color: 'text-orange-600',
   },
   {
     type: 'offline_mid_session',
     label: 'Charger Offline – Mid-Session',
-    description: 'Charger goes silent for 5+ minutes during an active charging session.',
+    description: 'Charger goes silent for 8+ minutes during an active charging session. '
+      + 'One alert per outage and a notice when it is back online.',
     icon: <Clock size={18} />,
     color: 'text-red-600',
   },
   {
     type: 'fault',
     label: 'Fault / Error Code',
-    description: 'StatusNotification received with a non-NoError error code.',
+    description: 'A connector stays Faulted or Unavailable for 10+ minutes (self-clearing faults are skipped; '
+      + 'Status History still shows every one). A notice is sent when it clears.',
     icon: <AlertTriangle size={18} />,
     color: 'text-red-700',
+  },
+  {
+    type: 'feed_down',
+    label: 'Data Feed Down',
+    description: 'No LynkWell webhook traffic for 10+ minutes, or 3+ chargers at 2+ sites going silent together, '
+      + 'or the charger status refresh job stalling. Charger offline alerts are held back meanwhile. '
+      + 'ReCharge staff only.',
+    icon: <WifiOff size={18} />,
+    color: 'text-gray-700',
+    staffOnly: true,
   },
   {
     type: 'suspicious_vid',
@@ -99,6 +112,7 @@ const TYPE_LABELS: Record<string, string> = {
   offline_idle:        '⚠ Offline – Idle',
   offline_mid_session: '⚠ Offline – Mid-Session',
   fault:               '🔴 Fault',
+  feed_down:           '📡 Data Feed',
   suspicious_vid:      '🔍 Suspicious VID',
   pm_due_14d:          '🔔 PM Due Soon',
   pm_overdue:          '⚠ PM Overdue',
@@ -115,6 +129,7 @@ const EMPTY_DRAFT: Record<AlertType, Channels> = {
   offline_idle:        { ...BLANK },
   offline_mid_session: { ...BLANK },
   fault:               { ...BLANK },
+  feed_down:           { ...BLANK },
   suspicious_vid:      { ...BLANK },
   pm_due_14d:          { ...BLANK },
   pm_overdue:          { ...BLANK },
@@ -176,6 +191,7 @@ export function AlertsTab() {
       offline_idle:        map['offline_idle']        ?? { ...BLANK },
       offline_mid_session: map['offline_mid_session'] ?? { ...BLANK },
       fault:               map['fault']               ?? { ...BLANK },
+      feed_down:           map['feed_down']           ?? { ...BLANK },
       suspicious_vid:      map['suspicious_vid']      ?? { ...BLANK },
       pm_due_14d:          map['pm_due_14d']          ?? { ...BLANK },
       pm_overdue:          map['pm_overdue']          ?? { ...BLANK },
@@ -629,6 +645,7 @@ function TypeBadge({ type }: { type: string }) {
     offline_idle:        'bg-orange-50 text-orange-700',
     offline_mid_session: 'bg-red-50 text-red-700',
     fault:               'bg-red-100 text-red-800',
+    feed_down:           'bg-gray-100 text-gray-700',
     suspicious_vid:      'bg-yellow-50 text-yellow-800',
     pm_due_14d:          'bg-blue-50 text-blue-700',
     pm_overdue:          'bg-red-50 text-red-700',

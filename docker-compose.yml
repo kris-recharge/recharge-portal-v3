@@ -26,7 +26,10 @@ services:
       dockerfile: Dockerfile.web
       args:
         VITE_SUPABASE_URL: ${SUPABASE_URL}
-        VITE_SUPABASE_ANON_KEY: ${SUPABASE_ANON_KEY}
+        VITE_SUPABASE_PUBLISHABLE_KEY: ${SUPABASE_PUBLISHABLE_KEY:-}
+        # Legacy fallback, used only if SUPABASE_PUBLISHABLE_KEY is empty.
+        # Remove (with SUPABASE_ANON_KEY in .env) when legacy keys are disabled.
+        VITE_SUPABASE_ANON_KEY: ${SUPABASE_ANON_KEY:-}
         VITE_API_BASE: ""         # empty = relative URLs; Caddy serves both frontend + API
     env_file: .env                # makes .env vars available for the args substitution above
     container_name: rca_web_v3

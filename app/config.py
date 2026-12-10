@@ -15,10 +15,32 @@ AK_TZ = ZoneInfo("America/Anchorage")
 UTC   = ZoneInfo("UTC")
 
 # ── Supabase ──────────────────────────────────────────────────────────────────
-SUPABASE_URL              = os.environ["SUPABASE_URL"]
-SUPABASE_ANON_KEY         = os.environ["SUPABASE_ANON_KEY"]
-SUPABASE_SERVICE_ROLE_KEY = os.environ["SUPABASE_SERVICE_ROLE_KEY"]
-DATABASE_URL              = os.environ["DATABASE_URL"]
+SUPABASE_URL = os.environ["SUPABASE_URL"]
+DATABASE_URL = os.environ["DATABASE_URL"]
+
+# Supabase API keys. Supabase is retiring the legacy JWT keys (anon /
+# service_role) in early 2027 in favour of:
+#   SUPABASE_SECRET_KEY       sb_secret_...       server only, never in the browser
+#   SUPABASE_PUBLISHABLE_KEY  sb_publishable_...  safe for the browser bundle
+# The new secret key is NOT a JWT: send it in the `apikey` header only, never as
+# `Authorization: Bearer`.
+#
+# Until the legacy keys are switched off, a missing new key falls back to the
+# old variable so a deploy whose .env has not been updated yet keeps working.
+# Remove the fallbacks (and the old .env lines) when the legacy keys are disabled.
+SUPABASE_SECRET_KEY = os.getenv("SUPABASE_SECRET_KEY", "").strip()
+if not SUPABASE_SECRET_KEY:
+    SUPABASE_SECRET_KEY = os.environ["SUPABASE_SERVICE_ROLE_KEY"].strip()
+    _log.warning(
+        "SUPABASE_SECRET_KEY not set — falling back to the legacy "
+        "SUPABASE_SERVICE_ROLE_KEY. Add the sb_secret_... key to .env before "
+        "Supabase disables legacy keys."
+    )
+
+SUPABASE_PUBLISHABLE_KEY = (
+    os.getenv("SUPABASE_PUBLISHABLE_KEY", "").strip()
+    or os.getenv("SUPABASE_ANON_KEY", "").strip()
+)
 
 # ── Email ─────────────────────────────────────────────────────────────────────
 SMTP_HOST        = os.getenv("SMTP_HOST", "smtp.office365.com")

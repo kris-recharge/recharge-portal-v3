@@ -33,8 +33,8 @@ nano .env
 Fill in:
 ```
 SUPABASE_URL=https://tgnolprmusnapfuydubt.supabase.co
-SUPABASE_ANON_KEY=eyJhbGciOiJIUzI1NiIsInR5cCI6IkpXVCJ9...
-SUPABASE_SERVICE_ROLE_KEY=<GET FROM SUPABASE DASHBOARD → Settings → API>
+SUPABASE_PUBLISHABLE_KEY=sb_publishable_...   # Supabase → Project Settings → API Keys
+SUPABASE_SECRET_KEY=sb_secret_...             # server only — never in the frontend
 DATABASE_URL=postgresql://postgres.<ref>:<password>@aws-1-us-east-2.pooler.supabase.com:5432/postgres
 SMTP_HOST=smtp.gmail.com
 SMTP_PORT=587
@@ -61,10 +61,9 @@ ALLOWED_ORIGINS=https://www.rechargealaska.net
 
 ## 4. Build and start the containers
 ```bash
-docker compose build \
-  --build-arg VITE_SUPABASE_URL=https://tgnolprmusnapfuydubt.supabase.co \
-  --build-arg VITE_SUPABASE_ANON_KEY=eyJhbGciOiJIUzI1NiIsInR5cCI6IkpXVCJ9... \
-  --build-arg VITE_API_BASE=
+# VITE_* build args (URL + publishable key) are substituted from .env by
+# docker-compose.yml, so no --build-arg flags are needed.
+docker compose build
 
 docker compose up -d
 docker compose ps   # confirm both containers are "running"
@@ -193,10 +192,7 @@ Leave the Caddyfile redirect block in place permanently (zero cost).
 ## Updating v3 after code changes
 ```bash
 cd /opt/recharge-portal-v3
-git pull
-docker compose build --build-arg VITE_SUPABASE_URL=... --build-arg VITE_SUPABASE_ANON_KEY=...
-docker compose up -d
-# Re-copy frontend dist if changed (step 5 above)
+./deploy.sh   # git pull, build API + frontend, restart API, publish dist to /srv/app
 ```
 
 ### Hand-applied migrations (`app/migrations/*.sql`)

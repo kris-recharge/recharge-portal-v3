@@ -19,8 +19,8 @@ os.environ.update({
     "APP_ENV": "test",
     "DEV_BYPASS_AUTH": "false",
     "SUPABASE_URL": "http://supabase.invalid",
-    "SUPABASE_ANON_KEY": "test",
-    "SUPABASE_SERVICE_ROLE_KEY": "test",
+    "SUPABASE_PUBLISHABLE_KEY": "test",
+    "SUPABASE_SECRET_KEY": "test",
     "SMTP_USER": "test@example.invalid",
     "SMTP_PASSWORD": "test",
     # Never the real one, even when DB tests are skipped.

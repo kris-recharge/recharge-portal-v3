@@ -29,7 +29,7 @@ from typing import Annotated
 
 from fastapi import Cookie, Depends, HTTPException, Header, status
 
-from .config import SUPABASE_URL, SUPABASE_SERVICE_ROLE_KEY, DEV_BYPASS_AUTH
+from .config import SUPABASE_URL, SUPABASE_SECRET_KEY, DEV_BYPASS_AUTH
 
 
 # ── Data model ────────────────────────────────────────────────────────────────
@@ -94,7 +94,9 @@ def _supabase_get_user(access_token: str) -> dict | None:
     """
     url = f"{SUPABASE_URL.rstrip('/')}/auth/v1/user"
     req = urllib.request.Request(url, method="GET")
-    req.add_header("apikey", SUPABASE_SERVICE_ROLE_KEY)
+    # apikey identifies the project; Bearer is the USER's session JWT (a real
+    # JWT), which is what /auth/v1/user validates.
+    req.add_header("apikey", SUPABASE_SECRET_KEY)
     req.add_header("Authorization", f"Bearer {access_token}")
     try:
         with urllib.request.urlopen(req, timeout=5) as resp:
@@ -129,8 +131,10 @@ def _fetch_portal_user(email: str) -> dict:
         f"&email=ilike.{urllib.parse.quote(email.lower())}&limit=1"
     )
     req = urllib.request.Request(url, method="GET")
-    req.add_header("apikey", SUPABASE_SERVICE_ROLE_KEY)
-    req.add_header("Authorization", f"Bearer {SUPABASE_SERVICE_ROLE_KEY}")
+    # Secret key in `apikey` ONLY. sb_secret_... is not a JWT, so it must not be
+    # sent as `Authorization: Bearer`; with no Authorization header Supabase
+    # runs the request as service_role. (Also correct for the legacy key.)
+    req.add_header("apikey", SUPABASE_SECRET_KEY)
     req.add_header("Accept", "application/json")
     try:
         with urllib.request.urlopen(req, timeout=5) as resp:

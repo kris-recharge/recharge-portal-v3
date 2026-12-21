@@ -29,6 +29,7 @@ const TYPE_LABELS: Record<string, string> = {
   fault:              '🔴 Fault Detected',
   feed_down:          '📡 Data Feed',
   suspicious_vid:     '🔍 Suspicious VID',
+  watched_vid:        '👁 Watched VID',
   pm_due_14d:         '🔔 PM Due Soon',
   pm_overdue:         '⚠ PM Overdue',
 }

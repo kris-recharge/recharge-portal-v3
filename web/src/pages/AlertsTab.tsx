@@ -26,7 +26,7 @@ import {
 } from '../lib/push'
 import {
   Bell, BellOff, Clock, AlertTriangle, Wifi, WifiOff, Search, CalendarClock,
-  Smartphone, Mail, Send, Monitor,
+  Smartphone, Mail, Send, Monitor, Eye,
 } from 'lucide-react'
 
 // ── Alert type metadata ───────────────────────────────────────────────────────
@@ -84,6 +84,16 @@ const ALERT_DEFS: AlertMeta[] = [
     color: 'text-yellow-700',
   },
   {
+    type: 'watched_vid',
+    label: 'Watched VID',
+    description: 'A vehicle ID on the watch list sends Authorize on any charger: charger, connector, time and the '
+      + 'account that started the session. A second alert after the session gives the battery fingerprint '
+      + '(SoC gained, kWh, kWh per 100%, peak voltage). ReCharge staff only.',
+    icon: <Eye size={18} />,
+    color: 'text-purple-700',
+    staffOnly: true,
+  },
+  {
     type: 'pm_due_14d',
     label: 'PM Due in 14 Days',
     description: 'A scheduled preventive maintenance visit is coming up within 14 days. Sent once per PM cycle.',
@@ -114,6 +124,7 @@ const TYPE_LABELS: Record<string, string> = {
   fault:               '🔴 Fault',
   feed_down:           '📡 Data Feed',
   suspicious_vid:      '🔍 Suspicious VID',
+  watched_vid:         '👁 Watched VID',
   pm_due_14d:          '🔔 PM Due Soon',
   pm_overdue:          '⚠ PM Overdue',
   deadlines:           '📅 Deadline',
@@ -131,6 +142,7 @@ const EMPTY_DRAFT: Record<AlertType, Channels> = {
   fault:               { ...BLANK },
   feed_down:           { ...BLANK },
   suspicious_vid:      { ...BLANK },
+  watched_vid:         { ...BLANK },
   pm_due_14d:          { ...BLANK },
   pm_overdue:          { ...BLANK },
   deadlines:           { ...BLANK },
@@ -193,6 +205,7 @@ export function AlertsTab() {
       fault:               map['fault']               ?? { ...BLANK },
       feed_down:           map['feed_down']           ?? { ...BLANK },
       suspicious_vid:      map['suspicious_vid']      ?? { ...BLANK },
+      watched_vid:         map['watched_vid']         ?? { ...BLANK },
       pm_due_14d:          map['pm_due_14d']          ?? { ...BLANK },
       pm_overdue:          map['pm_overdue']          ?? { ...BLANK },
       deadlines:           map['deadlines']           ?? { ...BLANK },
@@ -647,6 +660,7 @@ function TypeBadge({ type }: { type: string }) {
     fault:               'bg-red-100 text-red-800',
     feed_down:           'bg-gray-100 text-gray-700',
     suspicious_vid:      'bg-yellow-50 text-yellow-800',
+    watched_vid:         'bg-purple-50 text-purple-700',
     pm_due_14d:          'bg-blue-50 text-blue-700',
     pm_overdue:          'bg-red-50 text-red-700',
   }

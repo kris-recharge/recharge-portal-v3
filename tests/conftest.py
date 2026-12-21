@@ -44,6 +44,7 @@ MIGRATIONS = [_MIGRATIONS_DIR / n for n in (
     "20261121_deadline_business_day_roll.sql",
     "20261206_deadline_report_kind.sql",
     "20261206_deadline_report_kind_kpb.sql",
+    "20261220_watched_vids.sql",
 )]
 
 # Just enough of the portal's existing tables (and Supabase's auth schema) for
@@ -53,7 +54,8 @@ CREATE SCHEMA IF NOT EXISTS auth;
 CREATE TABLE auth.users (id uuid PRIMARY KEY, email text NOT NULL);
 CREATE TABLE portal_users (
     id uuid PRIMARY KEY DEFAULT gen_random_uuid(), email text NOT NULL,
-    active boolean NOT NULL DEFAULT true, banner_all_alert_types boolean NOT NULL DEFAULT true);
+    active boolean NOT NULL DEFAULT true, banner_all_alert_types boolean NOT NULL DEFAULT true,
+    allowed_evse_ids text[]);
 CREATE TABLE alert_subscriptions (
     user_id uuid NOT NULL, alert_type text NOT NULL,
     enabled boolean NOT NULL DEFAULT false,
@@ -64,6 +66,21 @@ CREATE TABLE push_subscriptions (
     endpoint text NOT NULL UNIQUE, p256dh text NOT NULL, auth text NOT NULL,
     user_agent text NOT NULL DEFAULT '', device_label text,
     created_at timestamptz NOT NULL DEFAULT now(), last_seen_at timestamptz NOT NULL DEFAULT now());
+CREATE TABLE fired_alerts (
+    id bigint GENERATED ALWAYS AS IDENTITY PRIMARY KEY, fired_at timestamptz NOT NULL DEFAULT now(),
+    alert_type text NOT NULL, asset_id text, evse_name text, message text);
+-- The OCPP feed, as far as the watched-VID alerts read it.
+CREATE TABLE ocpp_events (
+    id bigint GENERATED ALWAYS AS IDENTITY PRIMARY KEY, whevt_id text UNIQUE,
+    received_at timestamptz NOT NULL, action text, message_type text, asset_id text,
+    action_payload jsonb, connector_id integer, transaction_id integer);
+CREATE TABLE authorize_methods (
+    start_whevt_id text, asset_id text, connector_id integer, transaction_id bigint,
+    start_received_at timestamptz, authorize_received_at timestamptz, id_tag text,
+    id_tags text[], id_tag_vid text, id_tag_effective text, authorization_method text);
+CREATE TABLE meter_values_parsed (
+    station_id text, connector_id integer, transaction_id bigint, ts timestamptz,
+    energy_wh numeric, soc numeric, voltage_v numeric);
 """
 
 
@@ -77,7 +94,9 @@ def db():
     with psycopg.connect(TEST_DATABASE_URL, autocommit=True) as conn:
         conn.execute(
             "DROP TABLE IF EXISTS admin_deadline_alerts, admin_deadlines, portal_users, "
-            "alert_subscriptions, push_subscriptions; DROP SCHEMA IF EXISTS auth CASCADE"
+            "alert_subscriptions, push_subscriptions, watched_vid_hits, watched_vids, "
+            "known_id_tags, fired_alerts, ocpp_events, authorize_methods, meter_values_parsed; "
+            "DROP SCHEMA IF EXISTS auth CASCADE"
         )
         for role in ("anon", "authenticated"):
             conn.execute(
@@ -93,7 +112,9 @@ def db():
 
 
 def make_client(email: str | None, user_id: str = "00000000-0000-0000-0000-0000000000aa"):
-    """A TestClient for the deadline + me + alert-config routers, signed in as `email`."""
+    """A TestClient for the deadline + me + alert-config routers, signed in as `email`.
+
+    External users are restricted to the single EVSE "X"."""
     from fastapi import FastAPI
     from fastapi.testclient import TestClient
 

@@ -202,11 +202,13 @@ class ExportRequest(BaseModel):
 # ── Alerts Config & History ───────────────────────────────────────────────────
 
 ALERT_TYPES = ("offline_idle", "offline_mid_session", "fault", "feed_down",
-               "suspicious_vid", "double_charge", "pm_due_14d", "pm_overdue", "deadlines")
+               "suspicious_vid", "double_charge", "watched_vid", "pm_due_14d", "pm_overdue",
+               "deadlines")
 
 # Alert types only @rechargealaska.net accounts may see or subscribe to.
 # feed_down is network-wide (LynkWell feed / status refresh), not one charger.
-STAFF_ALERT_TYPES = frozenset({"deadlines", "feed_down"})
+# watched_vid carries VIDs and the account tokens that started sessions.
+STAFF_ALERT_TYPES = frozenset({"deadlines", "feed_down", "watched_vid"})
 
 class AlertSubscription(BaseModel):
     alert_type: str   # one of ALERT_TYPES

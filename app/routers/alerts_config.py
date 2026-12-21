@@ -202,6 +202,13 @@ async def get_alert_history(user: CurrentUser):
             args.append(allowed)
             where.append(f"fa.asset_id = ANY(${len(args)}::text[])")
 
+        # Staff-only types never show in a non-staff History, whatever their
+        # asset_id. watched_vid logs the real charger, so EVSE scope alone
+        # would put VIDs and account tokens in front of that site's host.
+        if not (DEV_BYPASS_AUTH or is_staff(user.email)):
+            args.append(sorted(STAFF_ALERT_TYPES))
+            where.append(f"fa.alert_type <> ALL(${len(args)}::text[])")
+
         if not all_types:
             args.append(user.user_id)
             where.append(

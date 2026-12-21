@@ -340,6 +340,7 @@ export function buildMaintenanceExportUrl(params: {
 export type AlertType = 'offline_idle' | 'offline_mid_session' | 'fault' | 'suspicious_vid' | 'pm_due_14d' | 'pm_overdue'
   | 'feed_down'  // ReCharge staff only — the server leaves it out for everyone else
   | 'deadlines'  // ReCharge staff only
+  | 'watched_vid'  // ReCharge staff only
 
 export interface AlertSubscription {
   alert_type: AlertType

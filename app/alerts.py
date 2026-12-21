@@ -13,6 +13,9 @@ Polls Supabase every 60 seconds and checks these alert conditions:
   7. PM Due in 14 Days (pm_due_14d): next PM due date is 13–15 days out (fires once)
   8. PM Overdue (pm_overdue):        PM is due today or overdue; fires on due date then
                                      weekly until a new PM record is logged.
+  9. Watched VID (watched_vid):      a VID on public.watched_vids sent Authorize; a
+                                     second alert summarizes the session. Staff only.
+                                     Logic and dedupe live in app/watched_vids.py.
 
 1–4 read public.charger_health (refreshed every minute by the pg_cron job
 refresh_website_status), the same source as the website status, and their
@@ -60,6 +63,7 @@ from .constants import display_name
 from .db import get_conn_sync
 from .deadline_alerts import check_deadline_alerts
 from .push import build_payload, push_available, send_to_subscriptions
+from .watched_vids import ALERT_TYPE as WATCHED_VID, check_watched_vids
 
 # How many poll cycles between fired_alerts cleanup runs (60s × 240 = ~4 hours)
 _CLEANUP_EVERY_N = 240
@@ -952,6 +956,31 @@ def _check_suspicious_vid(conn) -> None:
         )
 
 
+# ── Watched VIDs ──────────────────────────────────────────────────────────────
+
+def _fire_watched_vid(conn, *, asset_id: str, evse_name: str, subject: str, message: str,
+                      title: str, rows: list[tuple[str, str]], timestamp_ak: str) -> None:
+    """Deliver a watched-VID alert through the normal path, staff only.
+
+    scope_asset_id=None is what keeps it staff only, the same way feed_down
+    is: only users with no EVSE restriction (the rechargealaska.net accounts)
+    match the subscription query, and the SSE banner skips every restricted
+    client. History hides the type from non-staff in alerts_config.py, since
+    fired_alerts.asset_id is the real charger here.
+    """
+    _fire_alert(
+        conn,
+        alert_type     = WATCHED_VID,
+        asset_id       = asset_id,
+        evse_name      = evse_name,
+        message        = message,
+        subject        = subject,
+        body_html      = _alert_body(title, rows),
+        timestamp_ak   = timestamp_ak,
+        scope_asset_id = None,
+    )
+
+
 # ── PM due-date alerts ────────────────────────────────────────────────────────
 
 def _check_double_charge(conn) -> None:
@@ -1336,6 +1365,12 @@ def _run_poll_loop() -> None:
                     logger.error("Charger health alerts failed: %s", exc, exc_info=True)
                 _check_suspicious_vid(conn)
                 _check_double_charge(conn)
+                # Own try: a missing watched_vids table (migration not yet
+                # applied) must not stop the checks below.
+                try:
+                    check_watched_vids(conn, fire=_fire_watched_vid, name_of=display_name)
+                except Exception as exc:
+                    logger.error("Watched VID alerts failed: %s", exc, exc_info=True)
 
                 # Roll the connector-count odometer forward (plug-in counter).
                 accumulate_connector_counts(conn)

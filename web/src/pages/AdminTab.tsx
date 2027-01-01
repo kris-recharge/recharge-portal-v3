@@ -15,7 +15,7 @@ import {
   fetchUtilityCredentials, upsertUtilityCredentials,
   fetchFleetUnitTypes, createFleetUnitType, updateFleetUnitType,
   fetchMaintenanceOverview, onboardFleetUnit, patchFleetUnit, moveFleetUnit, retireFleetUnit,
-  fetchSites,
+  fetchSites, createSite,
   UTILITY_LABELS,
   type AdminUser, type AdminPricing, type AdminEvse, type AdminUnidentifiedEvse,
   type UtilityAccount, type UtilityCredential, type UtilityName,
@@ -25,6 +25,7 @@ import { DeadlinesSection } from './DeadlinesSection'
 
 // ── Constants ─────────────────────────────────────────────────────────────────
 const CONNECTOR_OPTIONS = ['CHAdeMO', 'NACS', 'CCS']
+const NEW_SITE = '__new__'  // Site dropdown value for "Add new location"
 
 // ── Helpers ───────────────────────────────────────────────────────────────────
 
@@ -1146,6 +1147,7 @@ function OnboardUnitForm({ onCreated, editUnit, onCancel, prefillExternalId, def
     port_count: editUnit?.port_count != null ? String(editUnit.port_count) : '1',
     parts_on_order: editUnit?.parts_on_order ?? false,
   })
+  const [newSiteName, setNewSiteName] = useState('')
   const [saving, setSaving] = useState(false)
   const [err, setErr] = useState<string | null>(null)
 
@@ -1153,6 +1155,18 @@ function OnboardUnitForm({ onCreated, editUnit, onCancel, prefillExternalId, def
     e.preventDefault()
     setSaving(true); setErr(null)
     try {
+      // A new location is only created on save, so cancelling leaves nothing behind.
+      let siteId = form.site_id
+      if (siteId === NEW_SITE) {
+        const site = await createSite(newSiteName)
+        siteId = site.id
+        await Promise.all([
+          qc.invalidateQueries({ queryKey: ['maintenance-sites'] }),
+          qc.invalidateQueries({ queryKey: ['sites'] }),
+        ])
+        setForm(f => ({ ...f, site_id: site.id }))
+        setNewSiteName('')
+      }
       const payload = {
         serial_number: form.serial_number,
         name: form.name,
@@ -1163,7 +1177,7 @@ function OnboardUnitForm({ onCreated, editUnit, onCancel, prefillExternalId, def
         connector_1: form.connector_1 || null,
         connector_2: form.connector_2 || null,
         unit_type_id: form.unit_type_id,
-        site_id: form.site_id,
+        site_id: siteId,
         commission_date: form.commission_date || null,
         warranty_start: form.warranty_start || null,
         warranty_end: form.warranty_end || null,
@@ -1244,7 +1258,14 @@ function OnboardUnitForm({ onCreated, editUnit, onCancel, prefillExternalId, def
             className="w-full text-xs border border-gray-300 rounded px-2 py-1.5">
             <option value="">— Select —</option>
             {sites.map(s => <option key={s.id} value={s.id}>{s.name}</option>)}
+            <option value={NEW_SITE}>+ Add new location…</option>
           </select>
+          {form.site_id === NEW_SITE && (
+            <input required autoFocus aria-label="New location name" value={newSiteName}
+              onChange={e => setNewSiteName(e.target.value)} pattern=".*\S.*" title="Enter a location name"
+              placeholder="New location name, e.g. Moose Pass"
+              className="mt-1 w-full text-xs border border-gray-300 rounded px-2 py-1.5" />
+          )}
         </div>
         <div>
           <label className="block text-xs text-gray-500 mb-0.5">Make</label>

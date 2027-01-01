@@ -11,6 +11,7 @@ Routes:
   GET  /api/admin/fleet/unit-types            — list unit types (admin)
   POST /api/admin/fleet/unit-types            — create unit type (admin)
   PATCH /api/admin/fleet/unit-types/{type_id} — update unit type (admin)
+  POST /api/admin/fleet/sites                 — add a site/location (admin)
   POST /api/admin/fleet/onboard               — onboard new unit (admin)
   POST /api/admin/fleet/units/{charger_id}/move   — move unit to site (admin)
   POST /api/admin/fleet/units/{charger_id}/retire — retire unit (admin)
@@ -1349,3 +1350,35 @@ async def list_sites(_: CurrentUser):
             "SELECT id::text, name FROM sites ORDER BY name"
         )
     return [dict(r) for r in rows]
+
+
+class SiteCreate(BaseModel):
+    name: str
+
+
+@router.post("/api/admin/fleet/sites", status_code=201)
+async def create_site(body: SiteCreate, _: AdminUser):
+    """Add a site by name, or return the existing one if the name is taken.
+
+    Matching ignores case and extra spaces, so "moose  pass" can't become a
+    second Moose Pass, and retrying a failed onboard reuses the same site.
+    """
+    name = " ".join(body.name.split())
+    if not name:
+        raise HTTPException(400, "Location name is required")
+
+    async with acquire() as conn:
+        row = await conn.fetchrow(
+            "SELECT id::text, name FROM sites WHERE LOWER(name) = LOWER($1) LIMIT 1", name,
+        )
+        if not row:
+            # The no-op update makes RETURNING work if another request just added it.
+            row = await conn.fetchrow(
+                """
+                INSERT INTO sites (name) VALUES ($1)
+                ON CONFLICT (name) DO UPDATE SET name = EXCLUDED.name
+                RETURNING id::text, name
+                """,
+                name,
+            )
+    return dict(row)

@@ -904,6 +904,10 @@ export const updateMaintenanceRecordCosts = (
 export const fetchSites = (): Promise<Site[]> =>
   apiFetch<Site[]>('/api/maintenance/sites')
 
+// Add a site (admin). Returns the existing site if the name is already taken.
+export const createSite = (name: string): Promise<Site> =>
+  apiFetch<Site>('/api/admin/fleet/sites', { method: 'POST', body: JSON.stringify({ name }) })
+
 // Admin fleet — unit types
 export const fetchFleetUnitTypes = (): Promise<FleetUnitType[]> =>
   apiFetch<FleetUnitType[]>('/api/admin/fleet/unit-types')

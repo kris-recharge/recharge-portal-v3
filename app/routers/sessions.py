@@ -591,21 +591,17 @@ async def get_sessions(
                        -- Preparing. Removed 22 borrowed VIDs across all history —
                        -- every one fired while this connector was Unavailable,
                        -- Available or Charging — and cost no correct ones.
-                       AND (EXISTS (
-                           SELECT 1 FROM ocpp_events p
+                       AND ((
+                           -- Newest-first, one row: reading the history from its
+                           -- start made this slower every day (Dec 2026 export
+                           -- hit the 30 s command timeout).
+                           SELECT p.action_payload->>'status' FROM ocpp_events p
                             WHERE p.asset_id = s.station_id
                               AND p.action = 'StatusNotification'
                               AND p.connector_id = s.connector_id
-                              AND p.action_payload->>'status' = 'Preparing'
+                              AND p.action_payload->>'status' IS NOT NULL
                               AND p.received_at <= o.received_at
-                              AND NOT EXISTS (
-                                  SELECT 1 FROM ocpp_events p2
-                                   WHERE p2.asset_id = s.station_id
-                                     AND p2.action = 'StatusNotification'
-                                     AND p2.connector_id = s.connector_id
-                                     AND p2.received_at > p.received_at
-                                     AND p2.received_at <= o.received_at
-                                     AND p2.action_payload->>'status' <> 'Preparing'))
+                            ORDER BY p.received_at DESC LIMIT 1) = 'Preparing'
                        -- The ABB Terras' Preparing reaches the webhook up to 2.3 s
                        -- AFTER the Authorize it caused (charger-stamped it's ~5 s
                        -- earlier — delivery order, not charger order), so the check

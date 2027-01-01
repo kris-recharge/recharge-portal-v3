@@ -11,6 +11,7 @@ Polls Supabase every 60 seconds and checks these alert conditions:
   5. Suspicious VID:                same ID tag, energy < 1 kWh, new session within 5 min
   6. Double charge:                 card settled for a session an app credential tried
   7. PM Due in 14 Days (pm_due_14d): next PM due date is 13–15 days out (fires once)
+                                     Due dates come from app/pm_schedule.py, as on the tab.
   8. PM Overdue (pm_overdue):        PM is due today or overdue; fires on due date then
                                      weekly until a new PM record is logged.
   9. Watched VID (watched_vid):      a VID on public.watched_vids sent Authorize; a
@@ -40,7 +41,7 @@ import smtplib
 import threading
 import time
 from dataclasses import dataclass
-from datetime import date, datetime, timezone
+from datetime import datetime, timezone
 from email.mime.multipart import MIMEMultipart
 from email.mime.text import MIMEText
 from zoneinfo import ZoneInfo
@@ -62,6 +63,8 @@ from .connector_counts import ensure_tables as ensure_connector_count_tables
 from .constants import display_name
 from .db import get_conn_sync
 from .deadline_alerts import check_deadline_alerts
+from .pm_schedule import ak_today
+from .pm_schedule import next_due as pm_next_due
 from .push import build_payload, push_available, send_to_subscriptions
 from .watched_vids import ALERT_TYPE as WATCHED_VID, check_watched_vids
 
@@ -1166,7 +1169,7 @@ def _check_pm_due(conn) -> None:
                       (days_until < 0).  Fires again weekly while still overdue.
                       Deduplicated via fired_alerts (7-day window per unit).
     """
-    today = date.today()
+    today = ak_today()
     now_ak = _fmt_ak(datetime.now(tz=timezone.utc))
 
     # Fetch all active chargers with unit_type PM intervals and last PM timestamps
@@ -1219,12 +1222,6 @@ def _check_pm_due(conn) -> None:
         )
         rows = cur.fetchall()
 
-    def _next_due_date(last_ts, months) -> date | None:
-        if not months or not last_ts:
-            return None
-        last_d = last_ts.date() if hasattr(last_ts, "date") else last_ts
-        return date.fromordinal(last_d.toordinal() + months * 30)
-
     for row in rows:
         (charger_id, external_id, name, serial,
          q_months, sa_months, a_months,
@@ -1234,9 +1231,9 @@ def _check_pm_due(conn) -> None:
         candidates = [
             (d, label)
             for d, label in [
-                (_next_due_date(last_q,  q_months),  "Quarterly"),
-                (_next_due_date(last_sa, sa_months), "Semi-Annual"),
-                (_next_due_date(last_a,  a_months),  "Annual"),
+                (pm_next_due(last_q,  q_months),  "Quarterly"),
+                (pm_next_due(last_sa, sa_months), "Semi-Annual"),
+                (pm_next_due(last_a,  a_months),  "Annual"),
             ]
             if d is not None
         ]

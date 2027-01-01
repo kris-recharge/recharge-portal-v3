@@ -20,11 +20,9 @@ Routes:
 
 from __future__ import annotations
 
-import calendar
 import json
 from datetime import date, datetime, timedelta, timezone
 from typing import Annotated, Any
-from zoneinfo import ZoneInfo
 
 from fastapi import APIRouter, Depends, HTTPException, Query, status
 from pydantic import BaseModel
@@ -33,12 +31,11 @@ from .. import registry
 from ..auth import CurrentUser, PortalUser
 from ..config import DEV_BYPASS_AUTH
 from ..db import acquire
+from ..pm_schedule import AK_TZ, ak_date, ak_today, next_due
 
 router = APIRouter(tags=["maintenance"])
 
 ADMIN_EMAIL = "kris.hall@rechargealaska.net"
-
-_AK_TZ = ZoneInfo("America/Anchorage")
 
 
 # ── Admin guard ───────────────────────────────────────────────────────────────
@@ -92,41 +89,6 @@ def _parse_jsonb(v: Any) -> dict:
     return v if isinstance(v, dict) else {}
 
 
-def _ak_date(ts) -> date | None:
-    """The Alaska-local calendar date of a timestamptz.
-
-    asyncpg hands back tz-aware UTC datetimes, so a bare ``.date()`` is the UTC
-    day: a PM logged at 6pm Alaska lands on the *next* UTC date and would read a
-    day late everywhere. Naive datetimes are assumed to already be Alaska local.
-    """
-    if ts is None:
-        return None
-    if not isinstance(ts, datetime):
-        return ts  # already a date
-    if ts.tzinfo is None:
-        return ts.date()
-    return ts.astimezone(_AK_TZ).date()
-
-
-def _ak_today() -> date:
-    """Today in Alaska — the VPS runs UTC, which rolls over mid-afternoon here."""
-    return datetime.now(_AK_TZ).date()
-
-
-def _add_months(d: date, months: int) -> date:
-    """Add whole calendar months, clamping to the last valid day of the target month.
-
-    A PM done on 27-Jun is due again on 27-Jun, not 22-Jun: approximating a month
-    as 30 days drops ~5 days a year and the error compounds every cycle. Jan 31 +
-    1 month clamps to Feb 28/29.
-    """
-    total = (d.year * 12 + (d.month - 1)) + months
-    year, month = divmod(total, 12)
-    month += 1
-    return d.replace(year=year, month=month,
-                     day=min(d.day, calendar.monthrange(year, month)[1]))
-
-
 def _warranty_status(warranty_end: date | None, owner_name: str | None) -> dict:
     if warranty_end is None:
         if owner_name:
@@ -134,7 +96,7 @@ def _warranty_status(warranty_end: date | None, owner_name: str | None) -> dict:
                     "color": "gray", "asterisk": True}
         return {"status": "no_warranty", "label": "No Warranty", "color": "gray", "asterisk": False}
 
-    today = _ak_today()
+    today = ak_today()
     days_remaining = (warranty_end - today).days
 
     if today >= warranty_end:
@@ -313,7 +275,7 @@ async def maintenance_overview(
             for r in hyperdoc_rows
         }
 
-    today = _ak_today()
+    today = ak_today()
     result = []
     for c in charger_rows:
         cid = c["id"]
@@ -325,11 +287,8 @@ async def maintenance_overview(
         a_months  = c["interval_annual_months"] or 12
 
         def _next_due(last_ts, months):
-            if not months:
-                return None
-            if not last_ts:
-                return None  # Never had a PM — no calculated due date
-            return _add_months(_ak_date(last_ts), months).isoformat()
+            due = next_due(last_ts, months)  # None = never had a PM
+            return due.isoformat() if due else None
 
         # A higher-tier PM includes every lower-tier inspection, so it also
         # completes (and restarts the clock for) the lower tiers:
@@ -365,7 +324,7 @@ async def maintenance_overview(
             return ts.isoformat() if hasattr(ts, "isoformat") else str(ts)
 
         def _fmt_pm(ts):
-            d = _ak_date(ts)
+            d = ak_date(ts)
             return d.isoformat() if d else None
 
         result.append({
@@ -776,7 +735,7 @@ def _parse_performed_at(value: str | None) -> datetime | None:
     except ValueError:
         raise HTTPException(400, "performed_at must be an ISO date-time, e.g. 2026-11-20T14:30")
     if dt.tzinfo is None:
-        dt = dt.replace(tzinfo=_AK_TZ)
+        dt = dt.replace(tzinfo=AK_TZ)
     if dt > datetime.now(timezone.utc) + _FUTURE_SKEW:
         raise HTTPException(400, "performed_at cannot be in the future")
     return dt
